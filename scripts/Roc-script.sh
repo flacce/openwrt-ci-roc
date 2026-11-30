@@ -209,19 +209,21 @@ if up_file.is_file():
         'GEOSITE_VERSION_URL="${GEOSITE_VERSION_URL:-https://github.com/MetaCubeX/meta-rules-dat/commits/sing.atom}"'
     )
     atom_hook = """fetch_release_version() {
-\\tlocal effective_url version
-\\tif echo "$1" | grep -q '\\\\.atom$'; then
-\\t\\tlocal feed
-\\t\\tfeed="$(run_curl -fsSL --compressed --retry 3 --retry-all-errors \\\\
-\\t\\t\\t--retry-delay 1 --connect-timeout 10 --max-time 30 \\\\
-\\t\\t\\t-A "$USER_AGENT" "$1")" || return 1
-\\t\\tversion="$(printf '%s\\\\n' "$feed" | awk -F '[<>]' '/<updated>/ { version = $3; gsub(/[-:TZ]/, "", version); print version; exit }')"
-\\t\\tcase "$version" in
-\\t\\t??????????????) printf '%s\\\\n' "$version"; return 0 ;;
-\\t\\t*) return 1 ;;
-\\t\\tesac
-\\tfi"""
-    txt = txt.replace("fetch_release_version() {\\n\\tlocal effective_url version", atom_hook, 1)
+\tlocal effective_url version
+\tif echo "$1" | grep -q '\\.atom$'; then
+\t\tlocal feed
+\t\tfeed="$(run_curl 15 -fsSL --compressed \\
+\t\t\t-A "$USER_AGENT" "$1")" || return 1
+\t\tversion="$(printf '%s\\n' "$feed" | awk -F '[<>]' '/<updated>/ { version = $3; gsub(/[-:TZ]/, "", version); print version; exit }')"
+\t\tcase "$version" in
+\t\t??????????????) case "$version" in *[!0-9]*) return 1 ;; esac; printf '%s\\n' "$version"; return 0 ;;
+\t\t*) return 1 ;;
+\t\tesac
+\tfi"""
+    old_target = "fetch_release_version() {\n\tlocal effective_url version"
+    if old_target not in txt:
+        raise RuntimeError("update_resources.sh: fetch_release_version target not found")
+    txt = txt.replace(old_target, atom_hook, 1)
     up_file.write_text(txt, encoding="utf-8")
     print("==> Patched HomeProxy update_resources.sh to use MetaCubeX rulesets")
 EOF
@@ -230,6 +232,12 @@ EOF
   python3 - << 'EOF'
 import re
 from pathlib import Path
+
+def replace_once(text, old, new, label):
+    matches = text.count(old)
+    if matches != 1:
+        raise RuntimeError(f"{label}: expected exactly one match, found {matches}")
+    return text.replace(old, new, 1)
 
 # 1. Patch generate_client.uc
 gc_file = Path("package/luci-app-homeproxy/root/etc/homeproxy/scripts/generate_client.uc")
@@ -269,6 +277,52 @@ add_dns_group('dns_direct', (routing_mode === 'bypass_mainland_china') ? 'china-
 """
     gc = re.sub(r"(\tfor\s*\(\s*let\s+group\s+in\s+domain_groups\s*\)\s*\n\s*add_domain_dns_rules\(group\);)", dns_rules_inj + r"\1", gc)
 
+    # 国内域名仍由 geosite-cn/直连列表显式使用 china-dns；其余域名的
+    # DNS 兜底必须与 main-out 路由一致，且代理 DNS 失败时不得泄漏到 WAN DNS。
+    gc = replace_once(
+        gc,
+        "\t/* Bypass mode resolves everything unmatched through the mainland server. */\n"
+        "\tconfig.dns.final = (routing_mode === 'bypass_mainland_china') ? 'china-dns' : 'main-dns';",
+        "\t/* Match the default main-out route: only explicit mainland rules use china-dns. */\n"
+        "\tconfig.dns.final = 'main-dns';",
+        "HomeProxy DNS final fallback",
+    )
+    gc = replace_once(
+        gc,
+        "\t\t/* A valid DNS message may still report a temporary upstream failure. */\n"
+        "\t\tpush(config.dns.rules, {\n"
+        "\t\t\ttype: 'logical',\n"
+        "\t\t\tmode: 'or',\n"
+        "\t\t\trules: map(['SERVFAIL', 'REFUSED'], (rcode) => ({\n"
+        "\t\t\t\tmatch_response: true, response_rcode: rcode\n"
+        "\t\t\t})),\n"
+        "\t\t\taction: 'route',\n"
+        "\t\t\tserver: 'china-dns'\n"
+        "\t\t});",
+        "\t\t/* Never leak a failed proxied lookup to the WAN resolver. */\n"
+        "\t\tpush(config.dns.rules, {\n"
+        "\t\t\ttype: 'logical',\n"
+        "\t\t\tmode: 'or',\n"
+        "\t\t\trules: map(['SERVFAIL', 'REFUSED'], (rcode) => ({\n"
+        "\t\t\t\tmatch_response: true, response_rcode: rcode\n"
+        "\t\t\t})),\n"
+        "\t\t\taction: 'respond'\n"
+        "\t\t});",
+        "HomeProxy proxied DNS failure handling",
+    )
+    gc = replace_once(
+        gc,
+        "\taddress: [tun_addr4, tun_addr6],",
+        "\taddress: (ipv6_support === '1') ? [tun_addr4, tun_addr6] : [tun_addr4],",
+        "HomeProxy TUN IPv6 address guard",
+    )
+    gc = replace_once(
+        gc,
+        "\t\t\t{ source_ip_cidr: [tun_addr4, tun_addr6], invert: true }",
+        "\t\t\t{ source_ip_cidr: (ipv6_support === '1') ? [tun_addr4, tun_addr6] : [tun_addr4], invert: true }",
+        "HomeProxy TUN bypass source_ip_cidr IPv6 guard",
+    )
+
     inline_inj = """\n\n\tfor (let group in dns_groups) {
 \t\tadd_inline_domain_rule_set(config.route.rule_set, group, 'suffix');
 \t\tadd_inline_domain_rule_set(config.route.rule_set, group, 'keyword');
@@ -277,7 +331,20 @@ add_dns_group('dns_direct', (routing_mode === 'bypass_mainland_china') ? 'china-
     gc_file.write_text(gc, encoding="utf-8")
     print("==> Patched generate_client.uc for DNS direct/proxy lists")
 
-# 2. Patch luci.homeproxy
+# 2. Use an IP-address DoH endpoint so foreign DNS bootstrap never depends on WAN DNS.
+config_file = Path("package/luci-app-homeproxy/root/etc/config/homeproxy")
+if config_file.is_file():
+    config = config_file.read_text(encoding="utf-8")
+    config = replace_once(
+        config,
+        "\toption dns_server 'https://dns.quad9.net/dns-query'",
+        "\toption dns_server 'https://1.1.1.1/dns-query'",
+        "HomeProxy default proxied DNS endpoint",
+    )
+    config_file.write_text(config, encoding="utf-8")
+    print("==> Patched HomeProxy default proxied DNS endpoint")
+
+# 3. Patch luci.homeproxy
 rpcd_file = Path("package/luci-app-homeproxy/root/usr/share/rpcd/ucode/luci.homeproxy")
 if rpcd_file.is_file():
     rpcd = rpcd_file.read_text(encoding="utf-8")
@@ -287,7 +354,7 @@ if rpcd_file.is_file():
     rpcd_file.write_text(rpcd, encoding="utf-8")
     print("==> Patched luci.homeproxy for DNS direct/proxy lists & wildcard support")
 
-# 3. Patch client.js
+# 4. Patch client.js
 cjs_file = Path("package/luci-app-homeproxy/htdocs/luci-static/resources/view/homeproxy/client.js")
 if cjs_file.is_file():
     cjs = cjs_file.read_text(encoding="utf-8")
@@ -311,7 +378,7 @@ if cjs_file.is_file():
         cjs = cjs.replace(proxy_block, proxy_block + extra_tabs, 1)
     cjs_file.write_text(cjs, encoding="utf-8")
     print("==> Patched client.js for DNS direct/proxy lists & wildcard support")
-# 4. Patch homeproxy.uc (Wildcard *. support)
+# 5. Patch homeproxy.uc (Wildcard *. support)
 hp_file = Path("package/luci-app-homeproxy/root/etc/homeproxy/scripts/homeproxy.uc")
 if hp_file.is_file():
     hp = hp_file.read_text(encoding="utf-8")
