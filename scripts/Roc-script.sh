@@ -351,6 +351,12 @@ if rpcd_file.is_file():
     rpcd = re.sub(r"(function\s+appendGroup\(id\)\s*\{)", r"\1\n\t\tif (id in ['dns_proxy', 'dns_direct'])\n\t\t\treturn;", rpcd)
     rpcd = re.sub(r"(id\s+in\s+\[\s*'direct'\s*,\s*'proxy'\s*\])", r"id in ['direct', 'proxy', 'dns_proxy', 'dns_direct']", rpcd)
     rpcd = rpcd.replace("if (domain && !replace(domain, /^\\.+|\\.+$/g, ''))", "domain = replace(domain, /^\\*+\\.?/, '');\n\t\tif (domain && !replace(domain, /^\\.+|\\.+$/g, ''))")
+    rpcd = replace_once(
+        rpcd,
+        "default_mark: tun ? (tun.auto_redirect_output_mark || 0x2024) : null,",
+        "default_mark: tun ? (tun.auto_redirect_output_mark || 0x08000000) : null,",
+        "HomeProxy latency test TUN bypass mark",
+    )
     rpcd_file.write_text(rpcd, encoding="utf-8")
     print("==> Patched luci.homeproxy for DNS direct/proxy lists & wildcard support")
 
