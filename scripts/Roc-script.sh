@@ -160,6 +160,33 @@ function download_metacubex_rulesets() {
 
 wait
 
+# 同步 Lucky 核心到官方发布源（release.66666.host）最新正式版，避免上游 luci-app-lucky/GitHub 滞后导致固件降级
+if [ -f package/luci-app-lucky/lucky/Makefile ]; then
+  lucky_latest_ver="$(
+    curl -fsSL --connect-timeout 10 -m 20 -H "Accept: application/json" https://release.66666.host/.lucky-browse.json 2>/dev/null \
+      | jq -r '.[] | select(.is_dir == true) | .name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' 2>/dev/null \
+      | sed 's/^v//' \
+      | sort -V \
+      | tail -n 1 || true
+  )"
+  lucky_latest_ver="${lucky_latest_ver:-3.8.1}"
+  lucky_current_ver="$(sed -n 's/^PKG_VERSION:=//p' package/luci-app-lucky/lucky/Makefile | head -n 1)"
+  lucky_probe_url="https://release.66666.host/v${lucky_latest_ver}/${lucky_latest_ver}_lucky/lucky_${lucky_latest_ver}_Linux_arm64.tar.gz"
+
+  if [ -n "$lucky_latest_ver" ] && [ "$(printf '%s\n%s\n' "${lucky_current_ver:-0}" "$lucky_latest_ver" | sort -V | tail -n 1)" = "$lucky_latest_ver" ] && [ "$lucky_latest_ver" != "$lucky_current_ver" ]; then
+    if curl -fsSI --connect-timeout 10 -m 20 "$lucky_probe_url" >/dev/null 2>&1; then
+      sed -i "s|^PKG_VERSION:=.*|PKG_VERSION:=${lucky_latest_ver}|" package/luci-app-lucky/lucky/Makefile
+      sed -i "s|^PKG_SOURCE_URL:=.*|PKG_SOURCE_URL:=https://release.66666.host/v\$(PKG_VERSION)/\$(PKG_VERSION)_lucky|" package/luci-app-lucky/lucky/Makefile
+      sed -i "s|^PKG_HASH:=.*|PKG_HASH:=skip|" package/luci-app-lucky/lucky/Makefile
+      echo "==> Updated lucky core Makefile: ${lucky_current_ver:-unknown} -> ${lucky_latest_ver} (source: release.66666.host)"
+    else
+      echo "WARN: Lucky v${lucky_latest_ver} tarball unreachable at ${lucky_probe_url}; keeping Makefile version ${lucky_current_ver:-unknown}." >&2
+    fi
+  else
+    echo "==> Lucky core Makefile already up to date (${lucky_current_ver:-unknown})."
+  fi
+fi
+
 # HomeProxy 避免编译 sing-box（由 download_prebuilt_cores 注入预编译静态二进制）
 if [ -f package/luci-app-homeproxy/Makefile ]; then
   sed -i '/+sing-box/d' package/luci-app-homeproxy/Makefile
