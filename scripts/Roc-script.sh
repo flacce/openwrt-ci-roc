@@ -66,6 +66,102 @@ EOF
 # 移除过时或冲突的软件包
 find ./feeds/luci/collections/ -type f -name "Makefile" -exec sed -i "/attendedsysupgrade/d" {} + 2>/dev/null || true
 
+# 移除上游 default-settings 对 dnsmasq 日志的屏蔽，并添加开机/ifup 阶段 DHCP 漏配自动兜底
+for ds_file in package/emortal/default-settings/files/99-default-settings package/lean/default-settings/files/zzz-default-settings; do
+  [ -f "$ds_file" ] && sed -i '/log-facility/d' "$ds_file"
+done
+
+mkdir -p \
+  package/base-files/files/usr/libexec \
+  package/base-files/files/etc/hotplug.d/iface \
+  package/base-files/files/etc/init.d \
+  package/base-files/files/etc/uci-defaults
+
+cat << 'EOF' > package/base-files/files/usr/libexec/dnsmasq-dhcp-guard
+#!/bin/sh
+# Ensure dnsmasq regenerates dhcp-range if procd missed the boot interface trigger.
+TARGET_IFACE="$1"
+
+[ -x /etc/init.d/dnsmasq ] || exit 0
+/etc/init.d/dnsmasq running >/dev/null 2>&1 || exit 0
+
+. /lib/functions.sh
+. /lib/functions/network.sh
+
+has_dhcp_range() {
+	local netid="$1" conf found=0
+	for conf in /var/etc/dnsmasq.conf.*; do
+		[ -f "$conf" ] || continue
+		found=1
+		if grep -Eq "^dhcp-range=([^,]*,)*set:${netid}," "$conf" 2>/dev/null; then
+			return 0
+		fi
+	done
+	[ "$found" -eq 0 ] && return 0
+	return 1
+}
+
+needs_reload=0
+
+check_dhcp_section() {
+	local cfg="$1" iface netid ignore dhcpv4 proto subnet
+	[ "$needs_reload" -eq 0 ] || return 0
+	config_get iface "$cfg" interface
+	[ -n "$iface" ] || return 0
+	[ -z "$TARGET_IFACE" ] || [ "$iface" = "$TARGET_IFACE" ] || return 0
+	config_get_bool ignore "$cfg" ignore 0
+	[ "$ignore" -eq 0 ] || return 0
+	config_get dhcpv4 "$cfg" dhcpv4
+	[ "$dhcpv4" != "disabled" ] || return 0
+	network_get_protocol proto "$iface" || return 0
+	[ "$proto" = "static" ] || return 0
+	network_get_subnet subnet "$iface" || return 0
+	network_is_up "$iface" || return 0
+	config_get netid "$cfg" networkid "$iface"
+	if ! has_dhcp_range "$netid"; then
+		needs_reload=1
+	fi
+}
+
+config_load dhcp
+config_get maindhcp odhcpd maindhcp 0
+[ "${maindhcp:-0}" -gt 0 ] && exit 0
+config_foreach check_dhcp_section dhcp
+
+if [ "$needs_reload" -eq 1 ]; then
+	logger -t dnsmasq-dhcp-guard "Missing dhcp-range for active interface${TARGET_IFACE:+ $TARGET_IFACE}, reloading dnsmasq."
+	/etc/init.d/dnsmasq reload
+fi
+EOF
+
+cat << 'EOF' > package/base-files/files/etc/hotplug.d/iface/30-dnsmasq-dhcp
+#!/bin/sh
+[ "$ACTION" = "ifup" ] || exit 0
+[ -n "$INTERFACE" ] || exit 0
+[ -x /usr/libexec/dnsmasq-dhcp-guard ] && exec /usr/libexec/dnsmasq-dhcp-guard "$INTERFACE"
+EOF
+
+cat << 'EOF' > package/base-files/files/etc/init.d/dnsmasq-dhcp-guard
+#!/bin/sh /etc/rc.common
+
+START=99
+
+boot() {
+	[ -x /usr/libexec/dnsmasq-dhcp-guard ] && /usr/libexec/dnsmasq-dhcp-guard
+}
+EOF
+
+cat << 'EOF' > package/base-files/files/etc/uci-defaults/99-roc-dnsmasq-fix
+#!/bin/sh
+if [ -f /etc/dnsmasq.conf ]; then
+	sed -i '/^log-facility=\/dev\/null$/d' /etc/dnsmasq.conf
+fi
+if [ -x /etc/init.d/dnsmasq-dhcp-guard ]; then
+	/etc/init.d/dnsmasq-dhcp-guard enabled || /etc/init.d/dnsmasq-dhcp-guard enable
+fi
+exit 0
+EOF
+
 # 调整NSS驱动q6_region内存区域预留大小（ipq6018.dtsi默认预留85MB，ipq6018-512m.dtsi默认预留55MB，带WiFi必须至少预留54MB，以下分别是改成预留16MB、32MB、64MB和96MB）
 # sed -i 's/reg = <0x0 0x4ab00000 0x0 0x[0-9a-f]\+>/reg = <0x0 0x4ab00000 0x0 0x01000000>/' target/linux/qualcommax/files/arch/arm64/boot/dts/qcom/ipq6018-512m.dtsi
 # sed -i 's/reg = <0x0 0x4ab00000 0x0 0x[0-9a-f]\+>/reg = <0x0 0x4ab00000 0x0 0x02000000>/' target/linux/qualcommax/files/arch/arm64/boot/dts/qcom/ipq6018-512m.dtsi
@@ -237,7 +333,7 @@ if [ -f package/luci-app-lucky/lucky/Makefile ]; then
   fi
 fi
 
-chmod +x package/luci-app-homeproxy/root/etc/init.d/homeproxy package/luci-app-homeproxy/root/etc/uci-defaults/* package/luci-app-homeproxy/root/etc/homeproxy/scripts/*.sh package/luci-app-homeproxy/root/etc/homeproxy/scripts/*.uc package/luci-app-homeproxy/root/usr/libexec/* package/sing-box/files/sing-box.init 2>/dev/null || true
+chmod +x package/luci-app-homeproxy/root/etc/init.d/homeproxy package/luci-app-homeproxy/root/etc/uci-defaults/* package/luci-app-homeproxy/root/etc/homeproxy/scripts/*.sh package/luci-app-homeproxy/root/etc/homeproxy/scripts/*.uc package/luci-app-homeproxy/root/usr/libexec/* package/sing-box/files/sing-box.init package/base-files/files/usr/libexec/dnsmasq-dhcp-guard package/base-files/files/etc/init.d/dnsmasq-dhcp-guard package/base-files/files/etc/uci-defaults/99-roc-dnsmasq-fix 2>/dev/null || true
 chmod +x package/luci-app-athena-led/root/etc/init.d/athena_led package/luci-app-athena-led/root/usr/sbin/athena-led 2>/dev/null || true
 chmod -R a+rX package/luci-app-homeproxy/root/etc/homeproxy/dashboard package/luci-app-homeproxy/root/etc/homeproxy/resources 2>/dev/null || true
 

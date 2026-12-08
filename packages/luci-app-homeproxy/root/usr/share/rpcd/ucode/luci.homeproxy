@@ -7,7 +7,7 @@
 
 'use strict';
 
-import { lstat, mkdtemp, open, popen, readfile, rename, rmdir, unlink, writefile } from 'fs';
+import { access, lstat, mkdtemp, open, popen, readfile, rename, rmdir, unlink, writefile } from 'fs';
 import { cursor } from 'uci';
 import { task } from 'uloop';
 
@@ -144,6 +144,10 @@ function readCommand(command) {
 	return fd.close() === 0 ? output : null;
 }
 
+function timeoutPrefix(seconds) {
+	return access('/usr/bin/timeout', 'x') ? `/usr/bin/timeout ${seconds} ` : '';
+}
+
 function readNativeAPI(command) {
 	const config = readClientConfig();
 	const api = filter(config.services || [], (service) => service.type === 'api' && service.tag === 'api')[0];
@@ -151,8 +155,8 @@ function readNativeAPI(command) {
 	if (port < 1 || port > 65535)
 		return null;
 	return readCommand(sprintf(
-		'BOX_API_SECRET=%s /usr/bin/timeout 5 /usr/bin/sing-box api --url http://127.0.0.1:%d %s 2>/dev/null',
-		shellQuote(api.secret || ''), port, command
+		'BOX_API_SECRET=%s %s/usr/bin/sing-box api --url http://127.0.0.1:%d %s 2>/dev/null',
+		shellQuote(api.secret || ''), timeoutPrefix(5), port, command
 	));
 }
 
@@ -655,7 +659,7 @@ const methods = {
 					if (!writefile(path, sprintf('%.J\n', removeBlankAttrs(config))))
 						die('failed to write temporary sing-box configuration');
 					const tags = join(' ', map(batch, (entry) => shellQuote(entry.outbound.tag)));
-					const output = readCommand(`/usr/bin/timeout 8 /usr/bin/sing-box -c ${shellQuote(path)} tools urltest --url https://cp.cloudflare.com/generate_204 ${tags} 2>/dev/null`);
+					const output = readCommand(`${timeoutPrefix(8)}/usr/bin/sing-box -c ${shellQuote(path)} tools urltest --url https://cp.cloudflare.com/generate_204 ${tags} 2>/dev/null`);
 					const delays = output ? json(output) : [];
 					for (let i = 0; i < length(batch); i++) {
 						const entry = batch[i], delay = delays[i];

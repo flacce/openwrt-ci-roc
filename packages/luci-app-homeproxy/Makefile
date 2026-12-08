@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-homeproxy
 PKG_VERSION:=20261207
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_PO_VERSION:=$(PKG_VERSION)-r$(PKG_RELEASE)
 
 LUCI_TITLE:=The modern ImmortalWRT proxy platform for ARM64/AMD64. Powered by Sing-Box/TUN/AI Edition
@@ -20,6 +20,7 @@ LUCI_DEPENDS:= \
 	+curl \
 	+flock \
 	+unzip \
+	+coreutils-timeout \
 	+ucode-mod-digest \
 	+ucode-mod-math \
 	+ucode-mod-uloop

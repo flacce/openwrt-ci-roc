@@ -384,6 +384,18 @@ register_instances() {
 	fi
 }
 
+run_with_timeout() {
+	local seconds="$1"
+	shift
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$seconds" "$@"
+	elif [ -x /usr/bin/timeout ]; then
+		/usr/bin/timeout "$seconds" "$@"
+	else
+		"$@"
+	fi
+}
+
 wait_instance() {
 	local role="$1" previous="$2" pid last='' elapsed=0 stable=0
 	local path="$RUN_DIR/sing-box-$role.json" dns_port api_port api_secret
@@ -406,7 +418,7 @@ wait_instance() {
 				'; then
 					instance_wait_failure="DNS listener did not become ready on port $dns_port"
 				elif [ -n "$api_port" ] &&
-				     ! BOX_API_SECRET="$api_secret" timeout 2 "$PROG" api --url "http://127.0.0.1:$api_port" version >/dev/null 2>&1; then
+				     ! BOX_API_SECRET="$api_secret" run_with_timeout 2 "$PROG" api --url "http://127.0.0.1:$api_port" version >/dev/null 2>&1; then
 					instance_wait_failure="native API did not become ready on port $api_port"
 				else
 					return 0
