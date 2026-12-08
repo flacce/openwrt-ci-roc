@@ -1,0 +1,824 @@
+#!/usr/bin/ucode
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ *
+ * Copyright (C) 2023-2024 ImmortalWrt.org
+ */
+
+'use strict';
+
+import { lstat, mkdtemp, open, popen, readfile, rename, rmdir, unlink, writefile } from 'fs';
+import { cursor } from 'uci';
+import { task } from 'uloop';
+
+import {
+	HP_DIR, RUN_DIR, addECHDNS, createNodeOutboundTags, domainListPath,
+	findDomainGroupConflict, getTime, isBinary, normalizeDomainList, removeBlankAttrs, renderEndpoint, renderOutbound,
+	shellQuote, splitDomainList, validation
+} from '/etc/homeproxy/scripts/homeproxy.uc';
+
+function hasKernelModule(kmod) {
+	return (system(sprintf('[ -e "/lib/modules/$(uname -r)"/%s ]', shellQuote(kmod))) === 0);
+}
+
+const RESOURCES = {
+	geoip_cn: {
+		source: 'https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs',
+		version: `${HP_DIR}/resources/geoip_cn.ver`
+	},
+	geosite_cn: {
+		source: 'https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set-unstable/geosite-cn.srs',
+		version: `${HP_DIR}/resources/geosite_cn.ver`
+	},
+	dashboard: {
+		source: 'https://codeload.github.com/SagerNet/sing-box-dashboard/zip/refs/heads/gh-pages',
+		version: `${HP_DIR}/dashboard/dashboard.ver`
+	}
+};
+
+function resourceUpdateStatus() {
+	const data = trim(readfile(`${RUN_DIR}/update_resources.result`) || '');
+	if (!data)
+		return { running: false, status: null };
+
+	let result = {};
+	for (let line in split(data, '\n')) {
+		const pair = match(line, /^([^=]+)=(.*)$/);
+		if (pair)
+			result[pair[1]] = pair[2];
+	}
+	result.status = int(result.status);
+	result.running = result.running === '1';
+	result.core_updated = result.core_updated === '1';
+	result.dashboard_updated = result.dashboard_updated === '1';
+	result.apply_failed = result.apply_failed === '1';
+	if (result.running) {
+		const pid = int(result.pid);
+		const starting = !pid && time() - int(result.started_at) < 5;
+		const command = pid ? readfile(`/proc/${pid}/cmdline`) || '' : '';
+		if (!starting && index(command, 'update_resources.sh') === -1 && index(command, '--worker') === -1) {
+			result.running = false;
+			result.status = 1;
+			result.error = 'interrupted';
+		}
+	}
+	return result;
+}
+
+const CONNECTION_SITES = {
+	baidu: 'https://www.baidu.com/',
+	bilibili: 'https://www.bilibili.com/',
+	jd: 'https://www.jd.com/',
+	google: 'https://www.google.com/',
+	github: 'https://github.com/',
+	youtube: 'https://www.youtube.com/'
+};
+
+function validDomainListId(id) {
+	return type(id) === 'string' && match(id, /^[A-Za-z0-9_]+$/);
+}
+
+function normalizeDomainContent(content) {
+	if (isBinary(content))
+		return null;
+
+	for (let domain in split(content || '', /[\r\n]+/)) {
+		domain = trim(domain);
+		domain = replace(domain, /^\*+\.?/, '');
+		if (domain && !replace(domain, /^\.+|\.+$/g, ''))
+			return null;
+	}
+
+	let domains = normalizeDomainList(content);
+	for (let domain in domains)
+		if (!validation('hostname', domain))
+			return null;
+	return length(domains) ? join('\n', domains) + '\n' : '';
+}
+
+function validateDomainLists(changes, routingMode, groupStates) {
+	const uci = cursor();
+	uci.load('homeproxy');
+
+	let groups = [], seen = {};
+	function appendGroup(id) {
+		if (id in ['dns_proxy', 'dns_direct'])
+			return;
+		if (!(id in ['direct', 'proxy', 'dns_proxy', 'dns_direct']) &&
+		    ((id in groupStates ? groupStates[id] : uci.get('homeproxy', id, 'enabled')) === '0'))
+			return;
+		if (id in seen)
+			return;
+		seen[id] = true;
+
+		const content = (id in changes) ? changes[id] : readfile(domainListPath(id));
+		const domains = normalizeDomainList(content);
+		if (length(domains))
+			push(groups, { id, ...splitDomainList(domains) });
+	}
+
+	appendGroup('direct');
+	if (routingMode === 'bypass_mainland_china')
+		appendGroup('proxy');
+	uci.foreach('homeproxy', 'domain_route', (section) => appendGroup(section['.name']));
+	for (let id in keys(changes))
+		if (!(id in ['direct', 'proxy', 'dns_proxy', 'dns_direct']))
+			appendGroup(id);
+
+	return findDomainGroupConflict(groups);
+}
+
+function readClientConfig() {
+	try {
+		return json(readfile(`${RUN_DIR}/sing-box-c.json`) || '{}');
+	} catch (e) {
+		return {};
+	}
+}
+
+function readCommand(command) {
+	const fd = popen(command);
+	if (!fd)
+		return null;
+	const output = fd.read('all');
+	return fd.close() === 0 ? output : null;
+}
+
+function readNativeAPI(command) {
+	const config = readClientConfig();
+	const api = filter(config.services || [], (service) => service.type === 'api' && service.tag === 'api')[0];
+	const port = int(api?.listen_port);
+	if (port < 1 || port > 65535)
+		return null;
+	return readCommand(sprintf(
+		'BOX_API_SECRET=%s /usr/bin/timeout 5 /usr/bin/sing-box api --url http://127.0.0.1:%d %s 2>/dev/null',
+		shellQuote(api.secret || ''), port, command
+	));
+}
+
+const methods = {
+	tailscale_status: {
+		call: function() {
+			const uci = cursor();
+			uci.load('homeproxy');
+			if (uci.get('homeproxy', 'tailscale', 'enabled') !== '1')
+				return { state: 'disabled' };
+			const output = readNativeAPI('tailscale status');
+			if (!output)
+				return { state: 'unavailable' };
+			let active = false, result = { state: 'unavailable' };
+			for (let line in split(output, '\n')) {
+				if (line && !match(line, /^\s/)) {
+					active = trim(line) === 'tailscale-out';
+					continue;
+				}
+				if (!active)
+					continue;
+				const state = match(line, /^\s+State:\s+([A-Za-z]+)\s*$/);
+				const auth = match(line, /^\s+Log in:\s+(https?:\/\/[^[:space:]<>"']+)\s*$/);
+				if (state)
+					result.state = state[1];
+				if (auth)
+					result.auth_url = auth[1];
+			}
+			if (result.state === 'Running')
+				delete result.auth_url;
+			return result;
+		}
+	},
+	domainlist_read: {
+		args: { id: 'id' },
+		call: function(req) {
+			const id = req.args?.id;
+			if (!validDomainListId(id))
+				return { content: null, error: 'illegal type' };
+
+			const filecontent = readfile(domainListPath(id));
+			return { content: filecontent };
+		}
+	},
+	domainlist_write: {
+		args: { lists: {}, routing_mode: 'routing_mode', group_states: {} },
+		call: function(req) {
+			const lists = req.args?.lists;
+			const routingMode = req.args?.routing_mode;
+			const groupStates = req.args?.group_states || {};
+			if (type(lists) !== 'object' || !(routingMode in ['bypass_mainland_china', 'global']))
+				return { result: false, error: 'invalid domain list request' };
+			if (type(groupStates) !== 'object')
+				return { result: false, error: 'invalid diversion group states' };
+			for (let id in keys(groupStates))
+				if (!validDomainListId(id) || !(groupStates[id] in ['0', '1']))
+					return { result: false, error: 'invalid diversion group states' };
+
+			let changes = {};
+			for (let id in keys(lists)) {
+				if (!validDomainListId(id) || type(lists[id]) !== 'string')
+					return { result: false, error: 'illegal domain list identifier' };
+
+				const content = normalizeDomainContent(lists[id]);
+				if (content === null)
+					return { result: false, error: `invalid domain in list ${id}` };
+				changes[id] = content;
+			}
+
+			const conflict = validateDomainLists(changes, routingMode, groupStates);
+			if (conflict)
+				return {
+					result: false,
+					error: `domain ${conflict.left.value} conflicts with ${conflict.right.value}`
+				};
+
+			if (system(`mkdir -p ${HP_DIR}/diversion`) !== 0)
+				return { result: false, error: 'failed to prepare domain list directory' };
+
+			let staged = [];
+			const cleanup = () => {
+				let succeeded = true;
+				for (let path in staged) {
+					if (lstat(path.temporary) && !unlink(path.temporary))
+						succeeded = false;
+					if (!path.preserve_backup && lstat(path.backup) && !unlink(path.backup))
+						succeeded = false;
+				}
+				return succeeded;
+			};
+
+			for (let id in keys(changes)) {
+				const file = domainListPath(id), temporary = file + '.new', backup = file + '.rollback';
+				const file_stat = lstat(file);
+				if ((file_stat && file_stat.type !== 'file') || lstat(temporary) || lstat(backup)) {
+					cleanup();
+					return { result: false, error: 'domain list transaction requires manual recovery' };
+				}
+
+				const path = {
+					file, temporary, backup,
+					had_original: !!file_stat,
+					installed: false,
+					preserve_backup: false
+				};
+				push(staged, path);
+
+				if (file_stat) {
+					const original = readfile(file);
+					if (original === null || writefile(backup, original) === null) {
+						const clean = cleanup();
+						return { result: false, error: clean ? 'failed to back up domain list' : 'failed to back up domain list; transaction files retained' };
+					}
+				}
+
+				if (writefile(temporary, changes[id]) === null) {
+					const clean = cleanup();
+					return { result: false, error: clean ? 'failed to stage domain list' : 'failed to stage domain list; transaction files retained' };
+				}
+			}
+
+			for (let path in staged) {
+				if (!rename(path.temporary, path.file)) {
+					let rollback_failed = false;
+					for (let i = length(staged) - 1; i >= 0; i--) {
+						const committed = staged[i];
+						if (!committed.installed)
+							continue;
+
+						if (committed.had_original) {
+							if (!rename(committed.backup, committed.file)) {
+								committed.preserve_backup = true;
+								rollback_failed = true;
+							}
+						} else if (!unlink(committed.file) && lstat(committed.file)) {
+							rollback_failed = true;
+						}
+					}
+
+					if (!cleanup())
+						rollback_failed = true;
+					return {
+						result: false,
+						error: rollback_failed ?
+							'failed to install domain list; rollback failed, recovery files retained' :
+							'failed to install domain list; previous files restored'
+					};
+				}
+				path.installed = true;
+			}
+
+			if (!cleanup())
+				return { result: true, warning: 'domain lists saved but transaction backup cleanup failed' };
+
+			return { result: true };
+		}
+	},
+	domainlist_remove: {
+		args: { id: 'id' },
+		call: function(req) {
+			const id = req.args?.id;
+			if (!validDomainListId(id) || id in ['direct', 'proxy'])
+				return { result: false, error: 'illegal domain list identifier' };
+
+			const file = domainListPath(id);
+			for (let path in [file, file + '.new']) {
+				if (readfile(path) === null)
+					continue;
+				unlink(path);
+				if (readfile(path) !== null)
+					return { result: false, error: 'failed to remove domain list' };
+			}
+
+			return { result: true };
+		}
+	},
+
+	certificate_write: {
+		args: { filename: 'filename' },
+		call: function(req) {
+			const writeCertificate = (filename, kind) => {
+				const tmpcert = '/tmp/homeproxy_certificate.tmp';
+				const filestat = lstat(tmpcert);
+
+				if (!filestat || filestat.type !== 'file' || filestat.size <= 0) {
+					system(`/bin/rm -f ${shellQuote(tmpcert)}`);
+					return { result: false, error: 'empty certificate file' };
+				}
+
+				let filecontent = readfile(tmpcert);
+				if (isBinary(filecontent)) {
+					system(`/bin/rm -f ${shellQuote(tmpcert)}`);
+					return { result: false, error: 'illegal file type: binary' };
+				}
+
+				const allowed = (kind === 'private') ?
+				      [ 'RSA PRIVATE KEY', 'EC PRIVATE KEY', 'PRIVATE KEY' ] :
+				      ((kind === 'ech') ? [ 'ECH CONFIGS' ] : [ 'CERTIFICATE' ]),
+				      multiple = kind === 'certificate',
+				      normalized = replace(trim(filecontent), /\r\n?/g, '\n'),
+				      lines = split(normalized, '\n');
+				let current, payload = '', blocks = 0, valid = true;
+
+				for (let line in lines) {
+					if (!current) {
+						if (!line)
+							continue;
+
+						const begin = match(line, /^-----BEGIN (.+)-----$/);
+						if (!begin || !(begin[1] in allowed)) {
+							valid = false;
+							break;
+						}
+
+						current = begin[1];
+						payload = '';
+						continue;
+					}
+
+					if (line === `-----END ${current}-----`) {
+						let decoded;
+						try {
+							decoded = payload ? b64dec(payload) : null;
+						} catch (e) {
+							decoded = null;
+						}
+
+						if (!decoded) {
+							valid = false;
+							break;
+						}
+
+						current = null;
+						payload = '';
+						blocks++;
+						continue;
+					}
+
+					if (!line || match(line, /^-----/) || !match(line, /^[A-Za-z0-9+\/]+={0,2}$/)) {
+						valid = false;
+						break;
+					}
+					payload += line;
+				}
+
+				if (!valid || current || blocks === 0 || (!multiple && blocks !== 1)) {
+					system(`/bin/rm -f ${shellQuote(tmpcert)}`);
+					return { result: false, error: 'this does not look like a correct PEM file' };
+				}
+
+				/* Sanitize certificate */
+				filecontent = trim(filecontent);
+				filecontent = replace(filecontent, /\r\n?/g, '\n');
+				if (!match(filecontent, /\n$/))
+					filecontent += '\n';
+
+				const certfile = `${HP_DIR}/certs/${filename}.pem`;
+				system(`/bin/mkdir -p ${shellQuote(HP_DIR + '/certs')}`);
+				if (writefile(certfile, filecontent) === null) {
+					system(`/bin/rm -f ${shellQuote(tmpcert)}`);
+					return { result: false, error: 'failed to write certificate file' };
+				}
+				if (system(`/bin/chown sing-box:sing-box ${shellQuote(HP_DIR + '/certs')} ${shellQuote(certfile)}`) !== 0 ||
+				    system(`/bin/chmod 700 ${shellQuote(HP_DIR + '/certs')}`) !== 0 ||
+				    system(`/bin/chmod 600 ${shellQuote(certfile)}`) !== 0) {
+					system(`/bin/rm -f ${shellQuote(tmpcert)} ${shellQuote(certfile)}`);
+					return { result: false, error: 'failed to set certificate file permissions' };
+				}
+				system(`/bin/rm -f ${shellQuote(tmpcert)}`);
+
+				return { result: true };
+			};
+
+			const filename = req.args?.filename;
+			switch (filename) {
+			case 'client_ca':
+			case 'server_publickey':
+				return writeCertificate(filename, 'certificate');
+			case 'client_ech_conf':
+				return writeCertificate(filename, 'ech');
+			case 'server_privatekey':
+				return writeCertificate(filename, 'private');
+			default:
+				return { result: false, error: 'illegal certificate filename' };
+			}
+		}
+	},
+
+	connection_check: {
+		args: { site: 'site' },
+		call: function(req) {
+			const requested_site = req.args?.site;
+			if (requested_site !== 'all' && !CONNECTION_SITES[requested_site])
+				return { result: false, error: 'illegal site' };
+
+			const sites = (requested_site === 'all') ? keys(CONNECTION_SITES) : [ requested_site ];
+			let commands = [];
+			for (let site in sites) {
+				push(commands, sprintf(
+					'/usr/bin/curl --location --silent --output /dev/null --user-agent %s --connect-timeout 5 --max-time 9 --write-out %s %s',
+					shellQuote('Mozilla/5.0'),
+					shellQuote(sprintf('%s\\t%%{http_code}\\t%%{time_appconnect}\\t%%{time_total}\\n', site)),
+					shellQuote(CONNECTION_SITES[site])
+				));
+			}
+
+			const fd = popen(sprintf('(%s & wait) 2>"/dev/null"', join(' & ', commands)));
+			if (!fd)
+				return { result: false, error: 'failed to execute connection test' };
+
+			let payload = '', line;
+			while (true) {
+				line = fd.read('line');
+				if (line === null || line === '')
+					break;
+				payload += line;
+			}
+			fd.close();
+
+			const responses = {};
+			const curlTimeMs = (value) => {
+				const parts = split(value || '0', '.');
+				const fraction = ((parts[1] || '') + '000');
+				return int(parts[0] || '0') * 1000 + int(substr(fraction, 0, 3));
+			};
+
+			for (let response in split(trim(payload), /[\r\n]+/)) {
+				const fields = split(response, '\t');
+				if (length(fields) !== 4 || !CONNECTION_SITES[fields[0]])
+					continue;
+
+				const latency_ms = curlTimeMs(fields[2]);
+				const total_ms = curlTimeMs(fields[3]);
+				const http_code = int(fields[1] || '0');
+				responses[fields[0]] = {
+					site: fields[0],
+					result: http_code >= 100 && http_code <= 599,
+					latency_ms,
+					timed_out: http_code === 0 && total_ms >= 8900
+				};
+			}
+
+			let results = [];
+			for (let site in sites)
+				push(results, responses[site] || { site, result: false, latency_ms: 0, timed_out: false });
+
+			return { results };
+		}
+	},
+
+	current_node_get: {
+		call: function() {
+			const uci = cursor();
+			uci.load('homeproxy');
+
+			const formatNode = (section_id, fallback_name) => {
+				if (!section_id || section_id in ['nil', 'same'])
+					return { id: section_id, label: fallback_name || section_id, type: null };
+
+				const section = uci.get_all('homeproxy', section_id);
+				if (!section || section['.type'] !== 'node')
+					return { id: section_id, label: fallback_name || section_id, type: null };
+
+				const address = trim(section.address || '');
+				const port = trim(section.port || '');
+				const label = trim(section.label || '') || ((address && port) ? `${address}:${port}` : section_id);
+				return {
+					id: section_id,
+					label,
+					type: section.type || null
+				};
+			};
+
+			const main_node = trim(uci.get('homeproxy', 'config', 'main_node') || 'nil');
+			let groups = {};
+			uci.foreach('homeproxy', 'domain_route', (section) => {
+				if (section.enabled !== '0' && section.node === 'urltest')
+					groups[section['.name']] = null;
+			});
+			const result = { mode: main_node, active: formatNode(main_node, main_node === 'nil' ? 'Disable' : null), error: null, groups };
+			if (main_node !== 'urltest' && !length(keys(groups)))
+				return result;
+
+			/* Read all group selections and their histories in one local request. */
+			let api_groups;
+			try {
+				const payload = readNativeAPI('group list --json');
+				api_groups = payload ? json(payload) : null;
+			} catch (e) {}
+			let node_ids = {};
+			for (let id, tag in createNodeOutboundTags(uci, 'homeproxy'))
+				node_ids[tag] = id;
+			if (main_node !== 'urltest')
+				node_ids['main-out'] = main_node;
+
+			function current(tag) {
+				const group = filter(api_groups || [], (entry) => entry.tag === tag)[0];
+				const selected = group?.selected;
+				if (!selected)
+					return { active: null, error: api_groups ? 'missing_current_proxy' : 'api_unavailable' };
+				const legacy_id = match(selected, /^cfg-(.*)-out$/)?.[1];
+				const history = filter(group.items || [], (item) => item.tag === selected)[0];
+				return {
+					active: formatNode(node_ids[selected] || legacy_id || selected, selected),
+					latency_ms: history?.urlTestTime ? (history.urlTestDelay || 0) : null,
+					measured_at: history?.urlTestTime ? getTime(history.urlTestTime) : null,
+					error: null
+				};
+			}
+			for (let id in keys(groups))
+				groups[id] = current(`domain-${id}-urltest`);
+			if (main_node === 'urltest') {
+				const main = current('main-out');
+				result.active = main.active || { id: 'urltest', label: 'URLTest', type: 'urltest' };
+				result.latency_ms = main.latency_ms;
+				result.measured_at = main.measured_at;
+				result.error = main.error;
+			}
+			return result;
+		}
+	},
+
+	node_latency_test: {
+		args: { nodes: [] },
+		call: function(req) {
+			const uci = cursor();
+			uci.load('homeproxy');
+			const dns_strategy = uci.get('homeproxy', 'config', 'ipv6_support') === '1' ?
+				'prefer_ipv6' : 'prefer_ipv4';
+			const running_config = readClientConfig();
+			const tun = filter(running_config.inbounds || [], (inbound) => inbound.type === 'tun' && inbound.auto_redirect)[0];
+			const result = (node, state, latency_ms, code, message) => ({
+				node, state, latency_ms, measured_at: time(), error: code ? { code, message } : null
+			});
+
+			let nodes = req.args?.nodes || [];
+			if (type(nodes) !== 'array')
+				nodes = [nodes];
+			let slots = [], entries = [], seen = {};
+			for (let value in nodes) {
+				const node = trim(sprintf('%s', value || ''));
+				if (!node || seen[node])
+					continue;
+				seen[node] = true;
+
+				const section = uci.get_all('homeproxy', node);
+				if (section?.['.type'] !== 'node') {
+					push(slots, { result: result(node, 'error', null, 'invalid_node', 'node section does not exist') });
+					continue;
+				}
+
+				try {
+					const endpoint = section.type === 'wireguard';
+					const outbound = endpoint ? renderEndpoint(section) : renderOutbound(section);
+					if (!outbound?.type)
+						die('failed to render sing-box outbound for node');
+					outbound.tag = `probe-${length(entries)}`;
+					const entry = { node, section, endpoint, outbound };
+					push(slots, entry);
+					push(entries, entry);
+				} catch (e) {
+					push(slots, { result: result(node, 'error', null, 'invalid_outbound', e.message) });
+				}
+			}
+			if (!length(entries))
+				return { results: map(slots, (slot) => slot.result) };
+
+			const lockfd = open(`${RUN_DIR}/latency-test.lock`, 'w', 0600);
+			if (!lockfd || lockfd.lock('xn') !== true) {
+				lockfd?.close();
+				for (let entry in entries)
+					entry.result = result(entry.node, 'error', null, 'runtime_prepare_failed', 'another latency test is running or the runtime lock is unavailable');
+				return { results: map(slots, (slot) => slot.result) };
+			}
+
+			const dir = mkdtemp(`${RUN_DIR}/latency-test.XXXXXX`);
+			const path = dir ? `${dir}/config.json` : null;
+			try {
+				if (!dir)
+					die('failed to create temporary configuration directory');
+				for (let offset = 0; offset < length(entries); offset += 16) {
+					const batch = slice(entries, offset, offset + 16);
+					const config = {
+						log: { disabled: true },
+						dns: { servers: [{ type: 'local', tag: 'local-dns' }], strategy: dns_strategy },
+						outbounds: [{ type: 'direct', tag: 'direct-out' }],
+						endpoints: [],
+						route: {
+							final: 'direct-out',
+							auto_detect_interface: true,
+							/* Leave test sockets outside the main core's TUN. */
+							default_mark: tun ? (tun.auto_redirect_output_mark || 0x08000000) : null,
+							default_domain_resolver: { server: 'local-dns', strategy: dns_strategy }
+						}
+					};
+					for (let entry in batch) {
+						push(entry.endpoint ? config.endpoints : config.outbounds, entry.outbound);
+						addECHDNS(config, entry.section, config.route.default_domain_resolver);
+					}
+					if (!writefile(path, sprintf('%.J\n', removeBlankAttrs(config))))
+						die('failed to write temporary sing-box configuration');
+					const tags = join(' ', map(batch, (entry) => shellQuote(entry.outbound.tag)));
+					const output = readCommand(`/usr/bin/timeout 8 /usr/bin/sing-box -c ${shellQuote(path)} tools urltest --url https://cp.cloudflare.com/generate_204 ${tags} 2>/dev/null`);
+					const delays = output ? json(output) : [];
+					for (let i = 0; i < length(batch); i++) {
+						const entry = batch[i], delay = delays[i];
+						if (!delay)
+							entry.result = result(entry.node, 'error', null, 'runtime_launch_failed', 'sing-box did not return a probe result');
+						else if (delay.error)
+							entry.result = result(entry.node, delay.timeout ? 'timeout' : 'error', null,
+								delay.timeout ? 'delay_timeout' : 'delay_failed', delay.error);
+						else
+							entry.result = result(entry.node, 'success', max(1, delay.delay), null, null);
+					}
+				}
+			} catch (e) {
+				for (let entry in entries)
+					entry.result ??= result(entry.node, 'error', null, 'runtime_prepare_failed', e.message);
+			}
+			if (path) {
+				unlink(path);
+				rmdir(dir);
+			}
+			lockfd.close();
+			return { results: map(slots, (slot) => slot.result) };
+		}
+	},
+
+	log_clean: {
+		args: { type: 'type' },
+		call: function(req) {
+			if (!(req.args?.type in ['homeproxy', 'sing-box-c', 'sing-box-s']))
+				return { result: false, error: 'illegal type' };
+
+			const filestat = lstat(`${RUN_DIR}/${req.args?.type}.log`);
+			if (filestat && writefile(`${RUN_DIR}/${req.args?.type}.log`, '') === null)
+				return { result: false, error: 'failed to clean log file' };
+			return { result: true };
+		}
+	},
+
+	singbox_generator: {
+		args: { type: 'type', params: 'params' },
+		call: function(req) {
+			if (!(req.args?.type in ['ech-keypair', 'uuid', 'reality-keypair', 'vapid-keypair', 'wg-keypair']))
+				return { result: false, error: 'illegal type' };
+
+			const type = req.args?.type;
+			const params = trim(req.args?.params || '');
+			let result = {};
+
+			const fd = popen(`/usr/bin/sing-box generate ${type}${params ? ' ' + shellQuote(params) : ''}`);
+			if (fd) {
+				let ech_cfg_set = false;
+				let ech_key_set = false;
+
+				for (let line = fd.read('line'); length(line); line = fd.read('line')) {
+					if (type === 'uuid')
+						result.uuid = trim(line);
+					else if (type in ['reality-keypair', 'vapid-keypair', 'wg-keypair']) {
+						let priv = match(trim(line), /PrivateKey: (.*)/);
+						if (priv)
+							result.private_key = priv[1];
+						let pub = match(trim(line), /PublicKey: (.*)/);
+						if (pub)
+							result.public_key = pub[1];
+					} else if (type in ['ech-keypair']) {
+						if (trim(line) === '-----BEGIN ECH CONFIGS-----')
+							ech_cfg_set = true;
+						else if (trim(line) === '-----BEGIN ECH KEYS-----')
+							ech_key_set = true;
+
+						if (ech_cfg_set)
+							result.ech_cfg = result.ech_cfg ? result.ech_cfg + '\n' + trim(line) : trim(line) ;
+						if (ech_key_set)
+							result.ech_key = result.ech_key ? result.ech_key + '\n' + trim(line) : trim(line) ;
+
+						if (trim(line) === '-----END ECH CONFIGS-----')
+							ech_cfg_set = false;
+						else if (trim(line) === '-----END ECH KEYS-----')
+							ech_key_set = false;
+					}
+				}
+
+				fd.close();
+			}
+
+			return { result };
+		}
+	},
+
+	singbox_get_features: {
+		call: function() {
+			let features = {};
+
+			const fd = popen('/usr/bin/sing-box version');
+			if (fd) {
+				for (let line = fd.read('line'); length(line); line = fd.read('line')) {
+					if (match(trim(line), /^sing-box version (.*)/))
+						features.version = match(trim(line), /^sing-box version (.*)/)[1];
+
+					let tags = match(trim(line), /^Tags: (.*)/);
+					if (tags)
+						for (let i in split(tags[1], ','))
+							features[i] = true;
+				}
+
+				fd.close();
+			}
+
+			features.hp_has_tcp_brutal = hasKernelModule('brutal.ko');
+
+			return features;
+		}
+	},
+
+	resources_get: {
+		call: function() {
+			let resources = [];
+			for (let resource_type in keys(RESOURCES)) {
+				const resource = RESOURCES[resource_type];
+				const version = trim(readfile(resource.version) || '');
+				push(resources, {
+					type: resource_type,
+					version: version || null,
+					source: resource.source
+				});
+			}
+			return { resources, update: resourceUpdateStatus() };
+		}
+	},
+	resources_update: {
+		call: function() {
+			const hpuci = cursor();
+			hpuci.load('homeproxy');
+			const mixed_port = int(hpuci.get('homeproxy', 'infra', 'mixed_port')) || 5330;
+			const update_proxy = (hpuci.get('homeproxy', 'subscription', 'update_via_proxy') === '1') ?
+				`HOMEPROXY_UPDATE_PROXY=${shellQuote(`http://127.0.0.1:${mixed_port}`)} ` : '';
+			const status = system(`${update_proxy}${HP_DIR}/scripts/update_resources.sh --background </dev/null >/dev/null 2>&1`);
+			if (status !== 0 && status !== 2)
+				return { status: 1, running: false, error: 'start_failed' };
+			return { ...resourceUpdateStatus(), already_running: status === 2 };
+		}
+	}
+};
+
+/* Run subprocess calls outside rpcd's event loop to avoid interrupted pipe reads. */
+for (let name in ['connection_check', 'current_node_get', 'node_latency_test', 'tailscale_status', 'singbox_get_features']) {
+	const handler = methods[name].call;
+	methods[name].call = function(req) {
+		const worker = task(() => {
+			try {
+				return { success: true, result: handler(req) };
+			} catch (e) {
+				return { success: false };
+			}
+		}, (response) => {
+			if (response?.success)
+				req.reply(response.result);
+			else
+				req.reply(null, 1);
+		});
+		if (worker)
+			return req.defer();
+		req.reply(null, 1);
+	};
+}
+
+return { 'luci.homeproxy': methods };

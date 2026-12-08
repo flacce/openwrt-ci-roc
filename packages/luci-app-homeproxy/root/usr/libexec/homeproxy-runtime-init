@@ -1,0 +1,46 @@
+#!/bin/sh
+
+dashboard_port="$(uci -q get homeproxy.config.dashboard_port)"
+dashboard_port_initialized="$(uci -q get homeproxy.config.dashboard_port_initialized)"
+
+mkdir -p /var/run/homeproxy || {
+	logger -t homeproxy 'Could not create the API runtime directory.'
+	exit 1
+}
+
+log() {
+	printf '%s [DAEMON] %s\n' "$(date "+%Y-%m-%d %H:%M:%S")" "$*" >> /var/run/homeproxy/homeproxy.log
+}
+
+valid_port() {
+	case "$1" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+if ! /usr/bin/sing-box api group list --help 2>/dev/null | grep -q -- '--json'; then
+	log "HomeProxy requires the bundled sing-box package with native HomeProxy tools."
+	exit 1
+fi
+
+if ! valid_port "$dashboard_port" || { [ "$dashboard_port" = 9095 ] && [ "$dashboard_port_initialized" != 1 ]; }; then
+	dashboard_port="$(/usr/libexec/homeproxy-random-port)"
+	if ! valid_port "$dashboard_port"; then
+		log 'Failed to allocate a runtime API port.'
+		exit 1
+	fi
+	if ! uci -q set "homeproxy.config.dashboard_port=$dashboard_port"; then
+		log 'Failed to set the runtime API port in UCI.'
+		exit 1
+	fi
+	dashboard_port_initialized=
+fi
+
+if [ "$dashboard_port_initialized" != 1 ]; then
+	if ! uci -q set homeproxy.config.dashboard_port_initialized=1 || ! uci -q commit homeproxy; then
+		log 'Failed to commit runtime API port.'
+		exit 1
+	fi
+	log "Initialized the runtime API on port $dashboard_port."
+fi

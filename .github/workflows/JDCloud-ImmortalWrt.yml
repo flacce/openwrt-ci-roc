@@ -13,6 +13,7 @@ on:
       - 'configs/General.config'
       - 'configs/qualcommax-base.config'
       - 'scripts/Roc-script.sh'
+      - 'packages/**'
   schedule:
     - cron: '35 19 * * *'
 
@@ -32,4 +33,4 @@ jobs:
       upload_bin_dir: false
       tz: Asia/Shanghai
       target_profile: jdcloud
-      cleanup_workflow_runs: true
+      cleanup_workflow_runs: false

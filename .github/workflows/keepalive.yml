@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout(检出代码)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Keepalive Commit(防休眠活跃提交)
         run: |

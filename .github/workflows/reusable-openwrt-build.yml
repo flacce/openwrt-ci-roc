@@ -364,7 +364,7 @@ jobs:
 
         # 统一重命名
         cp $OPENWRT_PATH/.config "${firmware_name}.config"
-        mv config.buildinfo "${firmware_name}.config.buildinfo"
+        [ -f config.buildinfo ] && mv config.buildinfo "${firmware_name}.config.buildinfo"
         [ -n "$manifest_file" ] && mv "$manifest_file" "${firmware_name}.manifest"
 
         # 打包 APK
