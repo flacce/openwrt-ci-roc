@@ -58,7 +58,6 @@ jobs:
       contents: write
       actions: write
     env:
-      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: true
       REPO_URL: ${{ inputs.repo_url }}
       REPO_BRANCH: ${{ inputs.repo_branch }}
       CONFIG_FILE: ${{ inputs.config_file }}
@@ -69,12 +68,14 @@ jobs:
       FIRMWARE_TAG: ${{ inputs.firmware_tag }}
       TZ: ${{ inputs.tz }}
       CCACHE_DIR: /mnt/openwrt/.ccache
+      CCACHE_MAXSIZE: 1G
 
     steps:
     - name: Initialization Environment(初始化环境)
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
         retry() {
           local n=1
           local max=3
@@ -141,7 +142,11 @@ jobs:
         cd /mnt/openwrt
         echo "OPENWRT_PATH=$PWD" >> $GITHUB_ENV
         VERSION_INFO=$(git show -s --date=short --format="主源码提交者: %an<br/>时间: %cd<br/>内容: %s<br/>hash: %H")
-        echo "VERSION_INFO=$VERSION_INFO" >> $GITHUB_ENV
+        {
+          echo "VERSION_INFO<<EOF_${GITHUB_RUN_ID}"
+          echo "$VERSION_INFO"
+          echo "EOF_${GITHUB_RUN_ID}"
+        } >> "$GITHUB_ENV"
         KERNEL_FILE=$(find target/linux/generic -maxdepth 1 -type f -name 'kernel-*' 2>/dev/null | sort -V | tail -n1 || true)
         VERSION_KERNEL=""
         if [ -n "${KERNEL_FILE:-}" ]; then
@@ -227,10 +232,12 @@ jobs:
           staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.VERSION_KERNEL }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-
           staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-
         path: |
-          ${{ env.OPENWRT_PATH }}/staging_dir
+          ${{ env.OPENWRT_PATH }}/staging_dir/host*
+          ${{ env.OPENWRT_PATH }}/staging_dir/toolchain-*
 
     - name: Refresh The Cache(刷新缓存)
       run: |
+        command -v ccache >/dev/null 2>&1 && ccache -M 1G || true
         if [ -d "$OPENWRT_PATH/staging_dir" ]; then
           find "$OPENWRT_PATH/staging_dir" -type d -name "stamp" -not -path "*target*" | while read -r dir; do
               find "$dir" -type f -exec touch {} +
@@ -310,6 +317,7 @@ jobs:
       run: |
         cd $OPENWRT_PATH
         make -j$(( $(nproc) + 1 )) || make -j1 V=s
+        command -v ccache >/dev/null 2>&1 && ccache -s || true
         echo "status=success" >> $GITHUB_OUTPUT
         echo "DATE=$(date +"%Y-%m-%d %H:%M:%S")" >> $GITHUB_ENV
         echo "FILE_DATE=$(date +"%Y.%m.%d")" >> $GITHUB_ENV
@@ -373,8 +381,12 @@ jobs:
           mkdir -p packages && mv -f "${apk_files[@]}" packages/
           tar -zcf "${firmware_name}.Packages.tar.gz" packages
           rm -rf packages
+        elif [ -d packages ]; then
+          tar -zcf "${firmware_name}.Packages.tar.gz" packages
+          rm -rf packages
         fi
         rm -f feeds.buildinfo version.buildinfo sha256sums profiles.json
+        find . -maxdepth 1 -type f ! -name "${firmware_name}.sha256sums" -printf '%f\0' | sort -z | xargs -0 -r sha256sum > "${firmware_name}.sha256sums"
         echo "FIRMWARE_PATH=$PWD" >> $GITHUB_ENV
 
     - name: Upload Firmware To Artifact(将固件上传到Artifact)
@@ -392,6 +404,7 @@ jobs:
       with:
         name: ${{ env.DATE }} for ${{ env.FIRMWARE_TAG }}
         allowUpdates: true
+        removeArtifacts: true
         tag: ${{ env.FIRMWARE_TAG }}
         token: ${{ secrets.GITHUB_TOKEN }}
         artifacts: ${{ env.FIRMWARE_PATH }}/*
@@ -418,6 +431,7 @@ jobs:
       with:
         name: ${{ env.DATE }} for ${{ env.FIRMWARE_TAG }}
         allowUpdates: true
+        removeArtifacts: true
         tag: ${{ env.FIRMWARE_TAG }}
         token: ${{ secrets.GITHUB_TOKEN }}
         artifacts: ${{ env.FIRMWARE_PATH }}/*
@@ -481,8 +495,16 @@ jobs:
 
     - name: Delete Old Workflows(删除旧工作流)
       if: inputs.cleanup_workflow_runs
-      uses: Mattraks/delete-workflow-runs@v2
-      with:
-        token: ${{ secrets.GITHUB_TOKEN }}
-        retain_days: 2
-        keep_minimum_runs: 1
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        cutoff=$(date -u -d '2 days ago' '+%Y-%m-%dT%H:%M:%SZ')
+        gh run list --repo "$GITHUB_REPOSITORY" --limit 100 --json databaseId,createdAt,status 2>/dev/null \
+          | jq -r --arg cutoff "$cutoff" '
+              [.[] | select(.status == "completed")]
+              | .[1:]
+              | .[] | select(.createdAt < $cutoff) | .databaseId
+            ' 2>/dev/null \
+          | while read -r run_id; do
+              [ -n "$run_id" ] && gh run delete "$run_id" --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+            done

@@ -72,22 +72,62 @@ find ./feeds/luci/collections/ -type f -name "Makefile" -exec sed -i "/attendeds
 # sed -i 's/reg = <0x0 0x4ab00000 0x0 0x[0-9a-f]\+>/reg = <0x0 0x4ab00000 0x0 0x04000000>/' target/linux/qualcommax/files/arch/arm64/boot/dts/qcom/ipq6018-512m.dtsi
 # sed -i 's/reg = <0x0 0x4ab00000 0x0 0x[0-9a-f]\+>/reg = <0x0 0x4ab00000 0x0 0x06000000>/' target/linux/qualcommax/files/arch/arm64/boot/dts/qcom/ipq6018-512m.dtsi
 
-# 调节IPQ60XX的1.5GHz频率电压(从0.9375V提高到0.95V，过低可能导致不稳定，过高可能增加功耗和发热，具体数值需要根据实际情况调整)
-if [ -f "target/linux/qualcommax/patches-6.12/0038-v6.16-arm64-dts-qcom-ipq6018-add-1.5GHz-CPU-Frequency.patch" ]; then
-  sed -i 's/opp-microvolt = <937500>;/opp-microvolt = <950000>;/' target/linux/qualcommax/patches-6.12/0038-v6.16-arm64-dts-qcom-ipq6018-add-1.5GHz-CPU-Frequency.patch
-fi
+# 调节IPQ60XX的1.5GHz频率电压(从0.9375V提高到0.95V，兼容6.12补丁与6.18+主线DTS)
+shopt -s nullglob
+for patch_dir in target/linux/qualcommax/patches-*; do
+  [ -d "$patch_dir" ] || continue
+  matched_opp_patch=0
+  for opp_patch in "$patch_dir"/*ipq6018*1.5GHz*.patch; do
+    sed -i 's/opp-microvolt = <937500>;/opp-microvolt = <950000>;/' "$opp_patch"
+    matched_opp_patch=1
+  done
+  if [ "$matched_opp_patch" -eq 0 ]; then
+    cat << 'EOF' > "$patch_dir/0999-arm64-dts-qcom-ipq6018-bump-1.5ghz-voltage.patch"
+--- a/arch/arm64/boot/dts/qcom/ipq6018.dtsi
++++ b/arch/arm64/boot/dts/qcom/ipq6018.dtsi
+@@ -138,7 +138,7 @@
+ 
+ 		opp-1512000000 {
+ 			opp-hz = /bits/ 64 <1512000000>;
+-			opp-microvolt = <937500>;
++			opp-microvolt = <950000>;
+ 			opp-supported-hw = <0x2>;
+ 			clock-latency-ns = <200000>;
+ 		};
+EOF
+  fi
+done
+shopt -u nullglob
 
 # 移除要替换的包（含 feeds 软链接，确保由 package/ 中的最新版本覆盖）
 rm -rf \
   feeds/luci/themes/luci-theme-argon \
+  feeds/luci/themes/luci-theme-aurora \
+  feeds/luci/applications/luci-app-aurora-config \
   feeds/luci/applications/luci-app-passwall \
   feeds/luci/applications/luci-app-passwall2 \
   feeds/luci/applications/luci-app-homeproxy \
+  feeds/luci/applications/luci-app-lucky \
+  feeds/luci/applications/luci-app-easytier \
+  feeds/luci/applications/luci-app-athena-led \
   feeds/packages/net/sing-box \
+  feeds/packages/net/lucky \
+  feeds/packages/net/easytier \
+  package/feeds/luci/luci-theme-argon \
+  package/feeds/luci/luci-theme-aurora \
+  package/feeds/luci/luci-app-aurora-config \
+  package/feeds/luci/luci-app-passwall* \
   package/feeds/luci/luci-app-homeproxy \
-  package/feeds/luci/luci-i18n-homeproxy-zh-cn \
-  package/feeds/packages/sing-box \
-  package/feeds/packages/sing-box-tiny
+  package/feeds/luci/luci-i18n-homeproxy-* \
+  package/feeds/luci/luci-app-lucky \
+  package/feeds/luci/luci-i18n-lucky-* \
+  package/feeds/luci/luci-app-easytier \
+  package/feeds/luci/luci-i18n-easytier-* \
+  package/feeds/luci/luci-app-athena-led \
+  package/feeds/luci/luci-i18n-athena-led-* \
+  package/feeds/packages/sing-box* \
+  package/feeds/packages/lucky \
+  package/feeds/packages/easytier*
 
 # Git稀疏克隆，只克隆指定目录到本地
 function git_sparse_clone() {
@@ -105,34 +145,53 @@ function git_sparse_clone() {
   rm -rf "$repo_dir"
 }
 
-# 下载 MetaCubeX (Mihomo) 官方高精度 Sing-Box 规则集并预置到固件中
+# 下载 MetaCubeX (Mihomo) 官方高精度 Sing-Box 规则集到临时暂存目录
 function download_metacubex_rulesets() {
-  mkdir -p files/etc/homeproxy/resources
+  local stage_dir="$1"
   echo "==> Downloading MetaCubeX high-precision rulesets (geoip-cn & geosite-cn)..."
-  local geoip_url="https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs"
-  local geosite_url="https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs"
-  local fallback_geoip="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs"
-  local fallback_geosite="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs"
-
-  retry curl -fsSL --connect-timeout 15 -m 60 -o files/etc/homeproxy/resources/geoip_cn.srs "$geoip_url" || \
-    retry curl -fsSL --connect-timeout 15 -m 60 -o files/etc/homeproxy/resources/geoip_cn.srs "$fallback_geoip" || true
-  retry curl -fsSL --connect-timeout 15 -m 60 -o files/etc/homeproxy/resources/geosite_cn.srs "$geosite_url" || \
-    retry curl -fsSL --connect-timeout 15 -m 60 -o files/etc/homeproxy/resources/geosite_cn.srs "$fallback_geosite" || true
-
-  if [ -s files/etc/homeproxy/resources/geoip_cn.srs ] && [ -s files/etc/homeproxy/resources/geosite_cn.srs ]; then
-    date +"%Y%m%d%H%M" > files/etc/homeproxy/resources/geoip_cn.ver
-    date +"%Y%m%d%H%M" > files/etc/homeproxy/resources/geosite_cn.ver
-    echo "==> MetaCubeX rulesets successfully deployed to /etc/homeproxy/resources/."
+  local ruleset_ver=""
+  local atom_feed=""
+  if atom_feed="$(curl -fsSL --connect-timeout 10 -m 20 "https://github.com/MetaCubeX/meta-rules-dat/commits/sing.atom" 2>/dev/null)"; then
+    ruleset_ver="$(printf '%s\n' "$atom_feed" | awk -F '[<>]' '/<updated>/ { ver = $3; gsub(/[-:TZ]/, "", ver); print ver; exit }' || true)"
   fi
+  if ! printf '%s\n' "$ruleset_ver" | grep -Eq '^[0-9]{14}$'; then
+    ruleset_ver="$(date -u +"%Y%m%d%H%M%S")"
+  fi
+  printf '%s\n' "$ruleset_ver" > "$stage_dir/ruleset.ver"
+
+  local res primary_url fallback_url tmp
+  for res in geoip_cn geosite_cn; do
+    case "$res" in
+      geoip_cn)
+        primary_url="https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs"
+        fallback_url="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs"
+        ;;
+      geosite_cn)
+        primary_url="https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs"
+        fallback_url="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs"
+        ;;
+    esac
+    tmp="$stage_dir/${res}.srs.tmp"
+    rm -f "$tmp"
+    retry curl -fsSL --connect-timeout 15 -m 60 -o "$tmp" "$primary_url" || \
+      retry curl -fsSL --connect-timeout 15 -m 60 -o "$tmp" "$fallback_url" || true
+    if [ -s "$tmp" ] && [ "$(wc -c < "$tmp")" -gt 1024 ]; then
+      mv -f "$tmp" "$stage_dir/${res}.srs"
+    else
+      rm -f "$tmp"
+    fi
+  done
 }
 
+RULESET_STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$RULESET_STAGE_DIR"' EXIT
+
 # 并行拉取第三方软件包及核心组件以提升效率
-( download_metacubex_rulesets ) &
+( download_metacubex_rulesets "$RULESET_STAGE_DIR" ) &
 ( clone_into https://github.com/EasyTier/luci-app-easytier package/luci-app-easytier ) &
 ( clone_into https://github.com/eamonxg/luci-theme-aurora package/luci-theme-aurora ) &
 ( clone_into https://github.com/eamonxg/luci-app-aurora-config package/luci-app-aurora-config ) &
 ( clone_into https://github.com/gdy666/luci-app-lucky package/luci-app-lucky ) &
-( clone_into https://github.com/laipeng668/luci-app-gecoosac package/luci-app-gecoosac ) &
 ( clone_into https://github.com/NONGFAH/luci-app-athena-led package/luci-app-athena-led ) &
 
 wait
@@ -140,6 +199,15 @@ wait
 # 导入仓库内置的定制版 luci-app-homeproxy 与同源 sing-box（含全部自定义分流与原生工具补丁）
 rm -rf package/luci-app-homeproxy package/sing-box tmp/.packageinfo tmp/.config-package.in
 cp -a "$REPO_ROOT/packages/luci-app-homeproxy" "$REPO_ROOT/packages/sing-box" package/
+for res in geoip_cn geosite_cn; do
+  if [ -s "$RULESET_STAGE_DIR/${res}.srs" ]; then
+    mv -f "$RULESET_STAGE_DIR/${res}.srs" "package/luci-app-homeproxy/root/etc/homeproxy/resources/${res}.srs"
+    cp -f "$RULESET_STAGE_DIR/ruleset.ver" "package/luci-app-homeproxy/root/etc/homeproxy/resources/${res}.ver"
+    echo "==> MetaCubeX ${res} ruleset staged into package/luci-app-homeproxy."
+  else
+    echo "WARN: Failed to download MetaCubeX ${res}.srs; keeping in-repo fallback ruleset." >&2
+  fi
+done
 find package/luci-app-homeproxy package/sing-box -type f -exec touch {} +
 
 # 同步 Lucky 核心到官方发布源（release.66666.host）最新正式版，避免上游 luci-app-lucky/GitHub 滞后导致固件降级
@@ -171,4 +239,5 @@ fi
 
 chmod +x package/luci-app-homeproxy/root/etc/init.d/homeproxy package/luci-app-homeproxy/root/etc/uci-defaults/* package/luci-app-homeproxy/root/etc/homeproxy/scripts/*.sh package/luci-app-homeproxy/root/etc/homeproxy/scripts/*.uc package/luci-app-homeproxy/root/usr/libexec/* package/sing-box/files/sing-box.init 2>/dev/null || true
 chmod +x package/luci-app-athena-led/root/etc/init.d/athena_led package/luci-app-athena-led/root/usr/sbin/athena-led 2>/dev/null || true
+chmod -R a+rX package/luci-app-homeproxy/root/etc/homeproxy/dashboard package/luci-app-homeproxy/root/etc/homeproxy/resources 2>/dev/null || true
 
