@@ -226,10 +226,10 @@ jobs:
       uses: actions/cache@v6.1.0
       with:
         # 使用 run_id 作为 key 后缀，确保每次构建都写入新缓存条目
-        key: staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.VERSION_KERNEL }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-${{ github.run_id }}
+        key: staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-${{ env.VERSION_KERNEL }}-${{ github.run_id }}
         restore-keys: |
-          staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.VERSION_KERNEL }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-
-          staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.VERSION_KERNEL }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-
+          staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-${{ env.VERSION_KERNEL }}-
+          staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-
           staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-
         path: |
           ${{ env.OPENWRT_PATH }}/staging_dir/host*
@@ -490,8 +490,8 @@ jobs:
         cleanup_caches "dl-${SOURCE_REPO}-${REPO_BRANCH}-${{ inputs.target_profile }}"
         # ccache 前缀
         cleanup_caches "ccache-${SOURCE_REPO}-${REPO_BRANCH}-${DEVICE_TARGET}-${DEVICE_SUBTARGET}-${{ inputs.target_profile }}"
-        # staging 工具链前缀（包含 target_profile，防止不同 profile 相互误杀）
-        cleanup_caches "staging-${SOURCE_REPO}-${REPO_BRANCH}-${VERSION_KERNEL}-${DEVICE_TARGET}-${DEVICE_SUBTARGET}-${{ inputs.target_profile }}"
+        # staging 工具链前缀（包含 target_profile 且不含 VERSION_KERNEL，防止不同 profile 相互误杀并清理旧内核版本缓存）
+        cleanup_caches "staging-${SOURCE_REPO}-${REPO_BRANCH}-${DEVICE_TARGET}-${DEVICE_SUBTARGET}-${{ inputs.target_profile }}-"
 
     - name: Delete Old Workflows(删除旧工作流)
       if: inputs.cleanup_workflow_runs

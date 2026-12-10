@@ -333,6 +333,41 @@ if [ -f package/luci-app-lucky/lucky/Makefile ]; then
   fi
 fi
 
+# 同步 EasyTier 核心到 GitHub nightly release（https://github.com/EasyTier/EasyTier/releases/tag/nightly）
+if [ -d package/luci-app-easytier ] && [ -f package/luci-app-easytier/easytier/Makefile ]; then
+  et_asset_tag="$(
+    curl -fsSL --connect-timeout 10 -m 20 "https://github.com/EasyTier/EasyTier/releases/download/nightly/SHA256SUMS" 2>/dev/null \
+      | tr -d '\r' \
+      | sed -n 's|.*easytier-linux-aarch64-\([^[:space:]]*\)\.zip$|\1|p' \
+      | head -n 1 || true
+  )"
+  if [ -z "$et_asset_tag" ]; then
+    et_asset_tag="$(
+      curl -fsSL --connect-timeout 10 -m 20 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/EasyTier/EasyTier/releases/tags/nightly" 2>/dev/null \
+        | jq -r '.assets[].name' 2>/dev/null \
+        | sed -n 's|^easytier-linux-aarch64-\(.*\)\.zip$|\1|p' \
+        | head -n 1 || true
+    )"
+  fi
+  et_asset_tag="${et_asset_tag:-v2.7.1}"
+  et_pkg_ver="$(printf '%s\n' "$et_asset_tag" | sed 's/^v//; s/-/_/g')"
+  et_probe_url="https://github.com/EasyTier/EasyTier/releases/download/nightly/easytier-linux-aarch64-${et_asset_tag}.zip"
+  et_current_ver="$(sed -n 's/^EASYTIER_VERSION=//p' package/luci-app-easytier/version.mk 2>/dev/null | head -n 1)"
+
+  if [ -n "$et_pkg_ver" ] && curl -fsSLI --connect-timeout 10 -m 20 "$et_probe_url" >/dev/null 2>&1; then
+    if [ -f package/luci-app-easytier/version.mk ]; then
+      sed -i "s|^EASYTIER_VERSION=.*|EASYTIER_VERSION=${et_pkg_ver}|" package/luci-app-easytier/version.mk
+    fi
+    for et_mk in package/luci-app-easytier/easytier/Makefile package/luci-app-easytier/easytier-noweb/Makefile; do
+      [ -f "$et_mk" ] || continue
+      sed -i "s|https://github.com/EasyTier/EasyTier/releases/download/v\$(PKG_VERSION)/[^[:space:]]*\.zip|https://github.com/EasyTier/EasyTier/releases/download/nightly/easytier-linux-\$(APP_ARCH)-${et_asset_tag}.zip|g" "$et_mk"
+    done
+    echo "==> Updated EasyTier Makefile to nightly (${et_current_ver:-unknown} -> ${et_pkg_ver}, asset: ${et_asset_tag})"
+  else
+    echo "WARN: EasyTier nightly asset unreachable at ${et_probe_url}; keeping version ${et_current_ver:-unknown}." >&2
+  fi
+fi
+
 chmod +x package/luci-app-homeproxy/root/etc/init.d/homeproxy package/luci-app-homeproxy/root/etc/uci-defaults/* package/luci-app-homeproxy/root/etc/homeproxy/scripts/*.sh package/luci-app-homeproxy/root/etc/homeproxy/scripts/*.uc package/luci-app-homeproxy/root/usr/libexec/* package/sing-box/files/sing-box.init package/base-files/files/usr/libexec/dnsmasq-dhcp-guard package/base-files/files/etc/init.d/dnsmasq-dhcp-guard package/base-files/files/etc/uci-defaults/99-roc-dnsmasq-fix 2>/dev/null || true
 chmod +x package/luci-app-athena-led/root/etc/init.d/athena_led package/luci-app-athena-led/root/usr/sbin/athena-led 2>/dev/null || true
 chmod -R a+rX package/luci-app-homeproxy/root/etc/homeproxy/dashboard package/luci-app-homeproxy/root/etc/homeproxy/resources 2>/dev/null || true
