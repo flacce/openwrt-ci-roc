@@ -75,6 +75,7 @@ mkdir -p \
   package/base-files/files/usr/libexec \
   package/base-files/files/etc/hotplug.d/iface \
   package/base-files/files/etc/init.d \
+  package/base-files/files/etc/sysctl.d \
   package/base-files/files/etc/uci-defaults
 
 cat << 'EOF' > package/base-files/files/usr/libexec/dnsmasq-dhcp-guard
@@ -160,6 +161,17 @@ if [ -x /etc/init.d/dnsmasq-dhcp-guard ]; then
 	/etc/init.d/dnsmasq-dhcp-guard enabled || /etc/init.d/dnsmasq-dhcp-guard enable
 fi
 exit 0
+EOF
+
+# 固化 TCP 缓冲、慢启动与 BBR 拥塞控制参数
+cat << 'EOF' > package/base-files/files/etc/sysctl.d/99-roc-tcp-tuning.conf
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 8388608
+net.core.wmem_max = 8388608
+net.ipv4.tcp_rmem = 4096 262144 8388608
+net.ipv4.tcp_wmem = 4096 65536 8388608
+net.ipv4.tcp_slow_start_after_idle = 0
 EOF
 
 # 调整NSS驱动q6_region内存区域预留大小（ipq6018.dtsi默认预留85MB，ipq6018-512m.dtsi默认预留55MB，带WiFi必须至少预留54MB，以下分别是改成预留16MB、32MB、64MB和96MB）
