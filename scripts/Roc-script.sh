@@ -318,6 +318,73 @@ for res in geoip_cn geosite_cn; do
 done
 find package/luci-app-homeproxy package/sing-box -type f -exec touch {} +
 
+# 同步 sing-box 核心到 SagerNet/sing-box 最新 1.15.x release（含自定义补丁预检，失败自动回退到仓库内置版本）
+if [ -f package/sing-box/Makefile ]; then
+  sb_current_ver="$(sed -n 's/^PKG_UPSTREAM_VERSION:=//p' package/sing-box/Makefile | head -n 1 | tr -d '\r')"
+  sb_auth_header=()
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    sb_auth_header=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
+  sb_latest_tag="$(
+    curl -fsSL --connect-timeout 10 -m 20 \
+      -H "Accept: application/vnd.github+json" \
+      "${sb_auth_header[@]}" \
+      "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20" 2>/dev/null \
+      | jq -r '[.[] | select((.draft | not) and (.tag_name | test("^v1\\.15\\.[0-9]+")))] | sort_by(.published_at) | last | .tag_name // empty' 2>/dev/null || true
+  )"
+  sb_latest_ver="${sb_latest_tag#v}"
+
+  if [ -z "$sb_latest_ver" ]; then
+    echo "WARN: Failed to query latest sing-box 1.15.x release; keeping Makefile version ${sb_current_ver:-unknown}." >&2
+  elif [ "$sb_latest_ver" = "$sb_current_ver" ]; then
+    echo "==> sing-box Makefile already up to date (${sb_current_ver})."
+  else
+    sb_tar_url="https://codeload.github.com/SagerNet/sing-box/tar.gz/v${sb_latest_ver}"
+    sb_stage_dir="$(mktemp -d)"
+    sb_tar="${sb_stage_dir}/sing-box-${sb_latest_ver}.tar.gz"
+    sb_ok=1
+
+    if ! retry curl -fsSL --connect-timeout 15 -m 120 -o "$sb_tar" "$sb_tar_url"; then
+      echo "WARN: Failed to download sing-box v${sb_latest_ver}; keeping ${sb_current_ver}." >&2
+      sb_ok=0
+    elif [ ! -s "$sb_tar" ]; then
+      echo "WARN: Downloaded sing-box v${sb_latest_ver} tarball is empty; keeping ${sb_current_ver}." >&2
+      sb_ok=0
+    elif ! tar -xzf "$sb_tar" -C "$sb_stage_dir"; then
+      echo "WARN: Failed to extract sing-box v${sb_latest_ver}; keeping ${sb_current_ver}." >&2
+      sb_ok=0
+    else
+      sb_src_dir="${sb_stage_dir}/sing-box-${sb_latest_ver}"
+      if [ ! -d "$sb_src_dir" ]; then
+        echo "WARN: Extracted sing-box v${sb_latest_ver} dir missing; keeping ${sb_current_ver}." >&2
+        sb_ok=0
+      else
+        for sb_patch in package/sing-box/patches/*.patch; do
+          [ -f "$sb_patch" ] || continue
+          if ! patch -p1 --batch --forward -d "$sb_src_dir" < "$sb_patch" >/dev/null 2>&1; then
+            echo "WARN: sing-box patch ${sb_patch} does not apply cleanly to v${sb_latest_ver}; keeping ${sb_current_ver}." >&2
+            sb_ok=0
+            break
+          fi
+        done
+      fi
+    fi
+
+    if [ "$sb_ok" -eq 1 ]; then
+      sb_hash="$(sha256sum "$sb_tar" | awk '{print $1}')"
+      if [ -n "$sb_hash" ]; then
+        sed -i "s|^PKG_UPSTREAM_VERSION:=.*|PKG_UPSTREAM_VERSION:=${sb_latest_ver}|" package/sing-box/Makefile
+        sed -i "s|^PKG_RELEASE:=.*|PKG_RELEASE:=1|" package/sing-box/Makefile
+        sed -i "s|^PKG_HASH:=.*|PKG_HASH:=${sb_hash}|" package/sing-box/Makefile
+        echo "==> Updated sing-box Makefile: ${sb_current_ver:-unknown} -> ${sb_latest_ver} (sha256: ${sb_hash})"
+      else
+        echo "WARN: Failed to compute sha256 for sing-box v${sb_latest_ver}; keeping ${sb_current_ver}." >&2
+      fi
+    fi
+    rm -rf "$sb_stage_dir"
+  fi
+fi
+
 # 同步 Lucky 核心到官方发布源（release.66666.host）最新正式版，避免上游 luci-app-lucky/GitHub 滞后导致固件降级
 if [ -f package/luci-app-lucky/lucky/Makefile ]; then
   lucky_latest_ver="$(
