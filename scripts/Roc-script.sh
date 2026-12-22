@@ -376,6 +376,7 @@ if [ -f package/sing-box/Makefile ]; then
         sed -i "s|^PKG_UPSTREAM_VERSION:=.*|PKG_UPSTREAM_VERSION:=${sb_latest_ver}|" package/sing-box/Makefile
         sed -i "s|^PKG_RELEASE:=.*|PKG_RELEASE:=1|" package/sing-box/Makefile
         sed -i "s|^PKG_HASH:=.*|PKG_HASH:=${sb_hash}|" package/sing-box/Makefile
+        mkdir -p dl && cp -f "$sb_tar" "dl/sing-box-${sb_latest_ver}.tar.gz"
         echo "==> Updated sing-box Makefile: ${sb_current_ver:-unknown} -> ${sb_latest_ver} (sha256: ${sb_hash})"
       else
         echo "WARN: Failed to compute sha256 for sing-box v${sb_latest_ver}; keeping ${sb_current_ver}." >&2

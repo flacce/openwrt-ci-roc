@@ -68,31 +68,37 @@ jobs:
       FIRMWARE_TAG: ${{ inputs.firmware_tag }}
       TZ: ${{ inputs.tz }}
       CCACHE_DIR: /mnt/openwrt/.ccache
-      CCACHE_MAXSIZE: 1G
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPRESS: "1"
+      CCACHE_COMPRESSLEVEL: "6"
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      GOCACHE: /mnt/openwrt/.gocache
 
     steps:
     - name: Initialization Environment(初始化环境)
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-        retry() {
-          local n=1
-          local max=3
-          local delay=20
-          while true; do
-            "$@" && break || {
-              if [ $n -lt $max ]; then
-                n=$((n+1))
-                echo "Command failed. Retry $n/$max in ${delay}s..."
-                sleep $delay
-              else
-                echo "Command failed after $max attempts."
-                return 1
-              fi
-            }
-          done
-        }
+        sudo tee /usr/local/bin/retry >/dev/null <<'EOF'
+        #!/usr/bin/env bash
+        set -euo pipefail
+        n=1
+        max=${RETRY_MAX_ATTEMPTS:-3}
+        delay=${RETRY_DELAY_SECONDS:-20}
+        while true; do
+          "$@" && exit 0
+          if [ "$n" -lt "$max" ]; then
+            n=$((n + 1))
+            echo "Command failed. Retry ${n}/${max} in ${delay}s: $*" >&2
+            sleep "$delay"
+          else
+            echo "Command failed after ${max} attempts: $*" >&2
+            exit 1
+          fi
+        done
+        EOF
+        sudo chmod +x /usr/local/bin/retry
+
         # Remove pre-installed Microsoft apt repo to prevent 403 Forbidden failures during apt-get update
         grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
         retry sudo -E apt-get -y update
@@ -100,10 +106,7 @@ jobs:
           build-essential clang flex bison gawk gettext git libncurses-dev \
           libssl-dev rsync unzip zlib1g-dev file wget \
           libglib2.0-dev libelf-dev libgnutls28-dev jq \
-          bzip2 ccache ecj fastjar g++-multilib \
-          java-propose-classpath lib32ncurses-dev lib32z1-dev \
-          python3-setuptools python3-pyelftools subversion swig uglifyjs \
-          upx-ucl xmlto; then
+          bzip2 ccache python3-setuptools python3-pyelftools swig upx-ucl; then
           echo "Default package install failed, falling back to remote package list..."
           DEPENDS=$(curl -fsSL --connect-timeout 15 -m 30 ophub.org/ubuntu2404-make-openwrt-depends || true)
           if [ -n "$DEPENDS" ]; then
@@ -120,27 +123,10 @@ jobs:
 
     - name: Clone Source Code(克隆源代码)
       run: |
-        retry() {
-          local n=1
-          local max=3
-          local delay=20
-          while true; do
-            "$@" && break || {
-              if [ $n -lt $max ]; then
-                n=$((n+1))
-                echo "Command failed. Retry $n/$max in ${delay}s..."
-                sleep $delay
-              else
-                echo "Command failed after $max attempts."
-                return 1
-              fi
-            }
-          done
-        }
         df -hT $GITHUB_WORKSPACE
         sudo mkdir -p /mnt/openwrt
         sudo chown -R $(id -u):$(id -g) /mnt/openwrt
-        retry git clone --depth 1 -b $REPO_BRANCH --single-branch $REPO_URL /mnt/openwrt
+        retry git clone --depth 1 -b "$REPO_BRANCH" --single-branch "$REPO_URL" /mnt/openwrt
         cd /mnt/openwrt
         echo "OPENWRT_PATH=$PWD" >> $GITHUB_ENV
         VERSION_INFO=$(git show -s --date=short --format="主源码提交者: %an<br/>时间: %cd<br/>内容: %s<br/>hash: %H")
@@ -168,7 +154,7 @@ jobs:
         SOURCE_REPO="$(basename "$REPO_URL" .git)"
         echo "SOURCE_REPO=$SOURCE_REPO" >> $GITHUB_ENV
         merged_config="$GENERAL_CONFIG_FILE ${BASE_CONFIG_FILE:+$BASE_CONFIG_FILE} $CONFIG_FILE"
-        
+
         # 提取 target 架构（如 qualcommax）
         DEVICE_TARGET=$(grep -h -oP '^CONFIG_TARGET_\K(?!DEVICE|MULTI|OPTIONS|PER_DEVICE)[a-z0-9]+(?==y)' $merged_config | head -1 || true)
         if [ -z "$DEVICE_TARGET" ]; then
@@ -204,67 +190,49 @@ jobs:
           fi
         fi
 
-    - name: Cache DL Packages(缓存下载依赖)
-      uses: actions/cache@v6.1.0
+    - name: Restore DL Cache(恢复下载依赖缓存)
+      id: cache_dl
+      uses: actions/cache/restore@v6.1.0
       with:
-        # 使用 run_id 作为 key 后缀，确保每次构建都写入新缓存条目
         key: dl-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ inputs.target_profile }}-${{ github.run_id }}
         restore-keys: |
           dl-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ inputs.target_profile }}-
           dl-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-
         path: ${{ env.OPENWRT_PATH }}/dl
 
-    - name: Cache Compiler Output(缓存编译产物)
-      uses: actions/cache@v6.1.0
+    - name: Snapshot DL Cache State(记录DL缓存初始状态)
+      run: |
+        mkdir -p "$OPENWRT_PATH/dl"
+        DL_HASH_BEFORE=$(find "$OPENWRT_PATH/dl" -maxdepth 2 -type f -printf '%P %s\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+        echo "DL_HASH_BEFORE=$DL_HASH_BEFORE" >> $GITHUB_ENV
+
+    - name: Restore Compiler Cache(恢复编译产物缓存)
+      id: cache_compiler
+      uses: actions/cache/restore@v6.1.0
       with:
-        # 使用 run_id 作为 key 后缀，确保每次构建都写入新缓存条目
         key: ccache-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-${{ github.run_id }}
         restore-keys: |
           ccache-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-
           ccache-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-
-        path: ${{ env.OPENWRT_PATH }}/.ccache
+        path: |
+          ${{ env.OPENWRT_PATH }}/.ccache
+          ${{ env.OPENWRT_PATH }}/.gocache
 
-    - name: Cache Toolchain(缓存工具链)
-      uses: actions/cache@v6.1.0
+    - name: Restore Toolchain Cache(恢复工具链缓存)
+      id: cache_staging
+      uses: actions/cache/restore@v6.1.0
       with:
-        # 使用 run_id 作为 key 后缀，确保每次构建都写入新缓存条目
-        key: staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-${{ env.VERSION_KERNEL }}-${{ github.run_id }}
+        # 工具链与内核版本强绑定，精确命中时直接复用，避免每次无意义地删除重传
+        key: staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-${{ env.VERSION_KERNEL }}
         restore-keys: |
-          staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-${{ env.VERSION_KERNEL }}-
           staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-
           staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-
         path: |
           ${{ env.OPENWRT_PATH }}/staging_dir/host*
           ${{ env.OPENWRT_PATH }}/staging_dir/toolchain-*
 
-    - name: Refresh The Cache(刷新缓存)
-      run: |
-        command -v ccache >/dev/null 2>&1 && ccache -M 1G || true
-        if [ -d "$OPENWRT_PATH/staging_dir" ]; then
-          find "$OPENWRT_PATH/staging_dir" -type d -name "stamp" -not -path "*target*" | while read -r dir; do
-              find "$dir" -type f -exec touch {} +
-          done
-        fi
-
     - name: Install Feeds(安装feeds)
       run: |
-        retry() {
-          local n=1
-          local max=3
-          local delay=20
-          while true; do
-            "$@" && break || {
-              if [ $n -lt $max ]; then
-                n=$((n+1))
-                echo "Command failed. Retry $n/$max in ${delay}s..."
-                sleep $delay
-              else
-                echo "Command failed after $max attempts."
-                return 1
-              fi
-            }
-          done
-        }
         cd $OPENWRT_PATH
         sed -i '/telephony/d' feeds.conf.default 2>/dev/null || true
         sed -i '/video/d' feeds.conf.default 2>/dev/null || true
@@ -282,24 +250,8 @@ jobs:
         $GITHUB_WORKSPACE/$DIY_SCRIPT
 
     - name: Download DL Package(下载DL软件包)
+      id: download_dl
       run: |
-        retry() {
-          local n=1
-          local max=3
-          local delay=20
-          while true; do
-            "$@" && break || {
-              if [ $n -lt $max ]; then
-                n=$((n+1))
-                echo "Command failed. Retry $n/$max in ${delay}s..."
-                sleep $delay
-              else
-                echo "Command failed after $max attempts."
-                return 1
-              fi
-            }
-          done
-        }
         cat $GENERAL_CONFIG_FILE ${BASE_CONFIG_FILE:+$BASE_CONFIG_FILE} $CONFIG_FILE > $OPENWRT_PATH/.config
         cd $OPENWRT_PATH
         # 优化海外 CI 下载：剔除海外构建机访问极慢的国内镜像源，避免下载重试卡顿
@@ -308,17 +260,42 @@ jobs:
             "$OPENWRT_PATH/scripts/projectsmirrors.json" > "$OPENWRT_PATH/scripts/projectsmirrors.json.tmp" && \
             mv -f "$OPENWRT_PATH/scripts/projectsmirrors.json.tmp" "$OPENWRT_PATH/scripts/projectsmirrors.json" || true
         fi
-        [ -f "$OPENWRT_PATH/scripts/download.pl" ] && sed -i '/raw\\.gitmirror\\.com/d' "$OPENWRT_PATH/scripts/download.pl" || true
+        [ -f "$OPENWRT_PATH/scripts/download.pl" ] && sed -i '/raw\.gitmirror\.com/d' "$OPENWRT_PATH/scripts/download.pl" || true
         make defconfig
-        retry make download -j$(nproc)
+        retry make download -j$(( $(nproc) * 2 ))
+        DL_HASH_AFTER=$(find "$OPENWRT_PATH/dl" -maxdepth 2 -type f -printf '%P %s\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+        if [ "$DL_HASH_BEFORE" != "$DL_HASH_AFTER" ] || [ -z "${{ steps.cache_dl.outputs.cache-matched-key }}" ]; then
+          echo "dl_changed=true" >> "$GITHUB_OUTPUT"
+          echo "==> DL directory changed; cache will be updated after successful build."
+        else
+          echo "dl_changed=false" >> "$GITHUB_OUTPUT"
+          echo "==> DL directory unchanged; skipping redundant DL cache upload."
+        fi
         PACKAGES=$(grep -E '^CONFIG_PACKAGE_(luci-app-|luci-theme-|sing-box|lucky)' .config | grep '=y' | grep -v 'luci-i18n' | sed -e 's/CONFIG_PACKAGE_//g' -e 's/=y//g' | xargs | awk '{print $0}' | sed 's/ /, /g' || true)
         echo "PACKAGES=$PACKAGES" >> $GITHUB_ENV
+
+    - name: Prepare Build Caches(刷新缓存状态)
+      run: |
+        mkdir -p "$CCACHE_DIR" "$GOCACHE"
+        if command -v ccache >/dev/null 2>&1; then
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -z
+        fi
+        # 在 feeds 更新、DIY 脚本与 defconfig 全部完成后再刷新 stamp，防止因时间戳落后触发 tools/toolchain 重编
+        if [ -d "$OPENWRT_PATH/staging_dir" ]; then
+          find "$OPENWRT_PATH/staging_dir" -type d -name "stamp" -not -path "*target*" | while read -r dir; do
+            find "$dir" -type f -exec touch {} +
+          done
+        fi
 
     - name: Compile Firmware(开始编译固件)
       id: compile
       run: |
         cd $OPENWRT_PATH
+        BUILD_START=$(date +%s)
         make -j$(( $(nproc) + 1 )) || make -j1 V=s
+        BUILD_END=$(date +%s)
+        echo "==> Firmware compilation completed in $((BUILD_END - BUILD_START))s"
         command -v ccache >/dev/null 2>&1 && ccache -s || true
         echo "status=success" >> $GITHUB_OUTPUT
         echo "DATE=$(date +"%Y-%m-%d %H:%M:%S")" >> $GITHUB_ENV
@@ -340,9 +317,8 @@ jobs:
       if: failure()
       uses: actions/upload-artifact@v7.0.1
       with:
-        name: ${{ env.FIRMWARE_TAG }}-failure-logs-${{ github.run_number }}
+        name: build-failure-logs-${{ env.FIRMWARE_TAG }}-${{ github.run_id }}
         path: ${{ github.workspace }}/debug-logs
-        include-hidden-files: true
         if-no-files-found: warn
 
     - name: Check Space Usage(检查空间使用情况)
@@ -391,6 +367,24 @@ jobs:
         find . -maxdepth 1 -type f ! -name "${firmware_name}.sha256sums" -printf '%f\0' | sort -z | xargs -0 -r sha256sum > "${firmware_name}.sha256sums"
         echo "FIRMWARE_PATH=$PWD" >> $GITHUB_ENV
 
+        cat <<EOF > /tmp/release-body.md
+        **This is OpenWrt Firmware for ${FIRMWARE_TAG}**
+        ### 📒 固件信息
+        - 👤 发布维护: [@${GITHUB_REPOSITORY_OWNER}](https://github.com/${GITHUB_REPOSITORY_OWNER})
+        - 🚀 发布仓库: https://github.com/${GITHUB_REPOSITORY}/releases
+        - 🔌 已安装的插件及主题：
+        - **${PACKAGES}**
+        - 💻 这是 ${FIRMWARE_TAG} 平台使用的 OpenWrt 固件
+        - ⚽ 固件源码: ${REPO_URL}
+        - 💝 源码分支: ${REPO_BRANCH}
+        - 🌐 默认地址: **10.0.0.1**
+        - 🔑 默认密码: none
+        ### 🧊 固件版本
+        - 固件内核版本：**${VERSION_KERNEL}**
+        - 固件编译前最后一次➦[主源码](${REPO_URL})更新记录
+        - ${VERSION_INFO}
+        EOF
+
     - name: Upload Firmware To Artifact(将固件上传到Artifact)
       if: steps.compile.outputs.status == 'success' && !inputs.firmware_release
       uses: actions/upload-artifact@v7.0.1
@@ -410,22 +404,7 @@ jobs:
         tag: ${{ env.FIRMWARE_TAG }}
         token: ${{ secrets.GITHUB_TOKEN }}
         artifacts: ${{ env.FIRMWARE_PATH }}/*
-        body: |
-          **This is OpenWrt Firmware for ${{ env.FIRMWARE_TAG }}**
-          ### 📒 固件信息
-          - 👤 发布维护: [@${{ github.repository_owner }}](https://github.com/${{ github.repository_owner }})
-          - 🚀 发布仓库: https://github.com/${{ github.repository }}/releases
-          - 🔌 已安装的插件及主题：
-          - **${{ env.PACKAGES }}**
-          - 💻 这是 ${{ env.FIRMWARE_TAG }} 平台使用的 OpenWrt 固件
-          - ⚽ 固件源码: ${{ env.REPO_URL }}
-          - 💝 源码分支: ${{ env.REPO_BRANCH }}
-          - 🌐 默认地址: **10.0.0.1**
-          - 🔑 默认密码: none
-          ### 🧊 固件版本
-          - 固件内核版本：**${{ env.VERSION_KERNEL }}**
-          - 固件编译前最后一次➦[主源码](${{ env.REPO_URL }})更新记录
-          - ${{ env.VERSION_INFO }}
+        bodyFile: /tmp/release-body.md
 
     - name: Retry Release Upload On Transient Failure(失败后重试发布)
       if: steps.compile.outputs.status == 'success' && inputs.firmware_release && steps.release_upload.outcome == 'failure'
@@ -437,37 +416,18 @@ jobs:
         tag: ${{ env.FIRMWARE_TAG }}
         token: ${{ secrets.GITHUB_TOKEN }}
         artifacts: ${{ env.FIRMWARE_PATH }}/*
-        body: |
-          **This is OpenWrt Firmware for ${{ env.FIRMWARE_TAG }}**
-          ### 📒 固件信息
-          - 👤 发布维护: [@${{ github.repository_owner }}](https://github.com/${{ github.repository_owner }})
-          - 🚀 发布仓库: https://github.com/${{ github.repository }}/releases
-          - 🔌 已安装的插件及主题：
-          - **${{ env.PACKAGES }}**
-          - 💻 这是 ${{ env.FIRMWARE_TAG }} 平台使用的 OpenWrt 固件
-          - ⚽ 固件源码: ${{ env.REPO_URL }}
-          - 💝 源码分支: ${{ env.REPO_BRANCH }}
-          - 🌐 默认地址: **10.0.0.1**
-          - 🔑 默认密码: none
-          ### 🧊 固件版本
-          - 固件内核版本：**${{ env.VERSION_KERNEL }}**
-          - 固件编译前最后一次➦[主源码](${{ env.REPO_URL }})更新记录
-          - ${{ env.VERSION_INFO }}
+        bodyFile: /tmp/release-body.md
 
-    - name: Cleanup Old Caches(清理旧缓存)
-      # 仅在编译成功后、post-step 保存新缓存之前删除旧的同类缓存，防止构建失败时误删有效缓存，并防止多 profile 相互误删
+    - name: Cleanup Old Caches(按需清理旧缓存)
       if: steps.compile.outputs.status == 'success'
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        # 若环境变量未就绪，跳过清理
         if [ -z "${SOURCE_REPO:-}" ]; then
           echo "Skipping cache cleanup: SOURCE_REPO not set"
           exit 0
         fi
 
-        # 清理指定前缀的旧缓存
-        # keep=0：删除所有旧条目，post-step 会保存本次新缓存
         cleanup_caches() {
           local prefix="$1"
           local keep="${2:-0}"
@@ -488,12 +448,38 @@ jobs:
           done
         }
 
-        # dl 缓存前缀
-        cleanup_caches "dl-${SOURCE_REPO}-${REPO_BRANCH}-${{ inputs.target_profile }}"
-        # ccache 前缀
-        cleanup_caches "ccache-${SOURCE_REPO}-${REPO_BRANCH}-${DEVICE_TARGET}-${DEVICE_SUBTARGET}-${{ inputs.target_profile }}"
-        # staging 工具链前缀（包含 target_profile 且不含 VERSION_KERNEL，防止不同 profile 相互误杀并清理旧内核版本缓存）
-        cleanup_caches "staging-${SOURCE_REPO}-${REPO_BRANCH}-${DEVICE_TARGET}-${DEVICE_SUBTARGET}-${{ inputs.target_profile }}-"
+        if [ "${{ steps.download_dl.outputs.dl_changed }}" = "true" ]; then
+          cleanup_caches "dl-${SOURCE_REPO}-${REPO_BRANCH}-${{ inputs.target_profile }}-"
+        fi
+        cleanup_caches "ccache-${SOURCE_REPO}-${REPO_BRANCH}-${DEVICE_TARGET}-${DEVICE_SUBTARGET}-${{ inputs.target_profile }}-"
+        if [ "${{ steps.cache_staging.outputs.cache-hit }}" != "true" ]; then
+          cleanup_caches "staging-${SOURCE_REPO}-${REPO_BRANCH}-${DEVICE_TARGET}-${DEVICE_SUBTARGET}-${{ inputs.target_profile }}-"
+        fi
+
+    - name: Save DL Cache(按需保存下载依赖缓存)
+      if: steps.compile.outputs.status == 'success' && steps.download_dl.outputs.dl_changed == 'true'
+      uses: actions/cache/save@v6.1.0
+      with:
+        key: dl-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ inputs.target_profile }}-${{ github.run_id }}
+        path: ${{ env.OPENWRT_PATH }}/dl
+
+    - name: Save Compiler Cache(保存编译产物缓存)
+      if: steps.compile.outputs.status == 'success'
+      uses: actions/cache/save@v6.1.0
+      with:
+        key: ccache-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-${{ github.run_id }}
+        path: |
+          ${{ env.OPENWRT_PATH }}/.ccache
+          ${{ env.OPENWRT_PATH }}/.gocache
+
+    - name: Save Toolchain Cache(按需保存工具链缓存)
+      if: steps.compile.outputs.status == 'success' && steps.cache_staging.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6.1.0
+      with:
+        key: staging-${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}-${{ inputs.target_profile }}-${{ env.VERSION_KERNEL }}
+        path: |
+          ${{ env.OPENWRT_PATH }}/staging_dir/host*
+          ${{ env.OPENWRT_PATH }}/staging_dir/toolchain-*
 
     - name: Delete Old Workflows(删除旧工作流)
       if: inputs.cleanup_workflow_runs
