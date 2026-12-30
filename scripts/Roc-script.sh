@@ -386,27 +386,40 @@ if [ -f package/sing-box/Makefile ]; then
   fi
 fi
 
-# 同步 Lucky 核心到官方发布源（release.66666.host）最新正式版，避免上游 luci-app-lucky/GitHub 滞后导致固件降级
+# 同步 Lucky 核心到官方发布源（release.66666.host）最新正式版或 beta 版，避免上游 luci-app-lucky/GitHub 滞后导致固件降级
 if [ -f package/luci-app-lucky/lucky/Makefile ]; then
-  lucky_latest_ver="$(
+  lucky_entry="$(
     curl -fsSL --connect-timeout 10 -m 20 -H "Accept: application/json" https://release.66666.host/.lucky-browse.json 2>/dev/null \
-      | jq -r '.[] | select(.is_dir == true) | .name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' 2>/dev/null \
-      | sed 's/^v//' \
-      | sort -V \
+      | jq -r '
+          .[]
+          | select(.is_dir == true)
+          | .name as $dir
+          | select($dir | test("^v[0-9]+\\.[0-9]+\\.[0-9]+([-._]?(alpha|beta|rc)[0-9._-]*)?$"; "i"))
+          | ($dir | capture("^v(?<ver>[0-9]+\\.[0-9]+\\.[0-9]+)(?<pre>[-._]?(?:alpha|beta|rc)[0-9._-]*)?$"; "i")) as $m
+          | "\($m.ver) \(if ($m.pre // "") == "" then 1 else 0 end) \($dir)"
+        ' 2>/dev/null \
+      | sort -k1,1V -k2,2n -k3,3V \
       | tail -n 1 || true
   )"
-  lucky_latest_ver="${lucky_latest_ver:-3.8.1}"
+  if [ -n "$lucky_entry" ]; then
+    read -r lucky_latest_ver _ lucky_release_dir <<< "$lucky_entry"
+  else
+    lucky_latest_ver="3.10.0"
+    lucky_release_dir="v3.10.0beta"
+  fi
   lucky_current_ver="$(sed -n 's/^PKG_VERSION:=//p' package/luci-app-lucky/lucky/Makefile | head -n 1)"
-  lucky_probe_url="https://release.66666.host/v${lucky_latest_ver}/${lucky_latest_ver}_lucky/lucky_${lucky_latest_ver}_Linux_arm64.tar.gz"
+  lucky_current_url="$(sed -n 's/^PKG_SOURCE_URL:=//p' package/luci-app-lucky/lucky/Makefile | head -n 1)"
+  lucky_target_url="https://release.66666.host/${lucky_release_dir}/\$(PKG_VERSION)_lucky"
+  lucky_probe_url="https://release.66666.host/${lucky_release_dir}/${lucky_latest_ver}_lucky/lucky_${lucky_latest_ver}_Linux_arm64.tar.gz"
 
-  if [ -n "$lucky_latest_ver" ] && [ "$(printf '%s\n%s\n' "${lucky_current_ver:-0}" "$lucky_latest_ver" | sort -V | tail -n 1)" = "$lucky_latest_ver" ] && [ "$lucky_latest_ver" != "$lucky_current_ver" ]; then
+  if [ -n "$lucky_latest_ver" ] && [ "$(printf '%s\n%s\n' "${lucky_current_ver:-0}" "$lucky_latest_ver" | sort -V | tail -n 1)" = "$lucky_latest_ver" ] && { [ "$lucky_latest_ver" != "$lucky_current_ver" ] || [ "$lucky_current_url" != "$lucky_target_url" ]; }; then
     if curl -fsSI --connect-timeout 10 -m 20 "$lucky_probe_url" >/dev/null 2>&1; then
       sed -i "s|^PKG_VERSION:=.*|PKG_VERSION:=${lucky_latest_ver}|" package/luci-app-lucky/lucky/Makefile
-      sed -i "s|^PKG_SOURCE_URL:=.*|PKG_SOURCE_URL:=https://release.66666.host/v\$(PKG_VERSION)/\$(PKG_VERSION)_lucky|" package/luci-app-lucky/lucky/Makefile
+      sed -i "s|^PKG_SOURCE_URL:=.*|PKG_SOURCE_URL:=${lucky_target_url}|" package/luci-app-lucky/lucky/Makefile
       sed -i "s|^PKG_HASH:=.*|PKG_HASH:=skip|" package/luci-app-lucky/lucky/Makefile
-      echo "==> Updated lucky core Makefile: ${lucky_current_ver:-unknown} -> ${lucky_latest_ver} (source: release.66666.host)"
+      echo "==> Updated lucky core Makefile: ${lucky_current_ver:-unknown} -> ${lucky_latest_ver} (dir: ${lucky_release_dir}, source: release.66666.host)"
     else
-      echo "WARN: Lucky v${lucky_latest_ver} tarball unreachable at ${lucky_probe_url}; keeping Makefile version ${lucky_current_ver:-unknown}." >&2
+      echo "WARN: Lucky ${lucky_release_dir} tarball unreachable at ${lucky_probe_url}; keeping Makefile version ${lucky_current_ver:-unknown}." >&2
     fi
   else
     echo "==> Lucky core Makefile already up to date (${lucky_current_ver:-unknown})."

@@ -34,7 +34,7 @@
 由 [scripts/Roc-script.sh](scripts/Roc-script.sh) 与 [packages/](packages) 在构建阶段自动完成：
 
 - **内置同源 HomeProxy 与 Sing-Box**：内置定制版 `luci-app-homeproxy` 与同源 `sing-box` 源码包，构建时自动拉取 MetaCubeX 最新 `geoip_cn.srs` / `geosite_cn.srs` 规则集并预置。
-- **第三方组件自动同步**：并行拉取 `luci-app-easytier`、`luci-app-lucky`、`luci-theme-aurora`、`luci-app-aurora-config`、`luci-app-athena-led`，并自动同步 Lucky 最新正式版与 EasyTier Nightly 核心版本。
+- **第三方组件自动同步**：并行拉取 `luci-app-easytier`、`luci-app-lucky`、`luci-theme-aurora`、`luci-app-aurora-config`、`luci-app-athena-led`，并自动同步 Lucky 最新正式版/Beta 版与 EasyTier Nightly 核心版本。
 - **平台兼容与稳定性增强**：
   - 将 IPQ6018 1.5GHz OPP 电压调整为 `0.95V`（兼容 6.12 补丁与 6.18+ 主线 DTS）。
   - 移除 `dnsmasq` 日志屏蔽限制，新增 `dnsmasq-dhcp-guard` 服务与 `ifup` 热插拔兜底脚本，防止开机或接口重连时遗漏 `dhcp-range`。
